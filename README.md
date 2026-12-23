@@ -11,6 +11,6 @@ Core WebAssembly backend library for the [Drift](https://github.com/driftlang) t
 - **Symbol Renamer (`symbols/`):** Deterministic module symbol mangling, export filtering, and name-section rewriting.
 - **Linker (`link/`):** Multi-module section merging and function/type/global/memory index remapping.
 
-It uses it's own IR, similar to wat but more linear and readable.
+It uses its own IR, similar to WAT but more linear and readable.
 
  Built alongside Drift's multi-file module system as first step in bootstrapping the backend.
