@@ -13,4 +13,4 @@ Core WebAssembly backend library for the [Drift](https://github.com/driftlang) t
 
 It uses its own IR, similar to WAT but more linear and readable.
 
- Built alongside Drift's multi-file module system as first step in bootstrapping the backend.
+ Built alongside Drift's multi-file module system as the first step in bootstrapping the backend.
