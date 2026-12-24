@@ -1,0 +1,1 @@
+@driftc build ./src/main.drift -o bench.wasm && wasm-opt -O4 --enable-bulk-memory bench.wasm -o bencho.wasm

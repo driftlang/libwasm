@@ -1,2 +1,0 @@
-*.drift linguist-detectable=true
-*.drift linguist-language=Rust

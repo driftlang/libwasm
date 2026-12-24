@@ -1,0 +1,304 @@
+// ============================================================================
+// Index-Based Arena IR for WebAssembly 2.0 Modules
+// ============================================================================
+
+export struct Span {
+    off: u32,
+    size: u32,
+}
+
+export struct CustomDef {
+    name: Span,
+    bytes: Span,
+    after_sec: u8,
+}
+
+export struct FuncType {
+    param_off: u32,
+    param_count: u32,
+    result_off: u32,
+    result_count: u32,
+}
+
+export struct ImportDef {
+    mod_name: Span,
+    field_name: Span,
+    kind: u8,
+    idx: u32,
+}
+
+export struct LocalGroup {
+    count: u32,
+    val_type: u8,
+}
+
+export struct FuncDef {
+    type_idx: u32,
+    local_off: u32,
+    mut local_count: u32,
+    inst_off: u32,
+    mut inst_count: u32,
+}
+
+export struct TableDef {
+    elem_type: u8,
+    has_max: bool,
+    min: u32,
+    max: u32,
+}
+
+export struct MemoryDef {
+    has_max: bool,
+    min: u32,
+    max: u32,
+}
+
+export struct GlobalDef {
+    val_type: u8,
+    mutable: bool,
+    init_off: u32,
+    init_count: u32,
+}
+
+export struct ExportDef {
+    name: Span,
+    kind: u8,
+    idx: u32,
+}
+
+export struct ElemDef {
+    flags: u32,
+    table_idx: u32,
+    offset_off: u32,
+    offset_count: u32,
+    elem_kind: u8,
+    items_off: u32,
+    items_count: u32,
+}
+
+export struct DataDef {
+    flags: u32,
+    mem_idx: u32,
+    offset_off: u32,
+    offset_count: u32,
+    bytes: Span,
+}
+
+export struct Inst {
+    op: u32,
+    imm0: u64,
+    imm1: u64,
+}
+
+export struct WasmModule {
+    mut pool: #tag<vec> [u8],
+    mut type_vals: #tag<vec> [u8],
+    mut customs: #tag<vec> [CustomDef],
+    mut types: #tag<vec> [FuncType],
+    mut imports: #tag<vec> [ImportDef],
+    mut func_types: #tag<vec> [u32],
+    mut tables: #tag<vec> [TableDef],
+    mut memories: #tag<vec> [MemoryDef],
+    mut globals: #tag<vec> [GlobalDef],
+    mut exports: #tag<vec> [ExportDef],
+    mut has_start: bool,
+    mut start_func: u32,
+    mut elems: #tag<vec> [ElemDef],
+    mut locals: #tag<vec> [LocalGroup],
+    mut funcs: #tag<vec> [FuncDef],
+    mut insts: #tag<vec> [Inst],
+    mut aux_u32: #tag<vec> [u32],
+    mut has_data_count: bool,
+    mut data: #tag<vec> [DataDef],
+}
+
+export fn module_new() WasmModule {
+    return WasmModule {
+        pool: [],
+        type_vals: [],
+        customs: [],
+        types: [],
+        imports: [],
+        func_types: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        exports: [],
+        has_start: false,
+        start_func: 0,
+        elems: [],
+        locals: [],
+        funcs: [],
+        insts: [],
+        aux_u32: [],
+        has_data_count: false,
+        data: [],
+    };
+}
+
+export fn intern_slice(mut m: WasmModule, src: #tag<vec> [u8], #t off: u32, #t count: u32) Span {
+    let start: u32 = #conv<u32> (#len m!.pool!);
+    mut i: u32 = 0;
+    while (i! < count!) {
+        let idx: u32 = off! + i!;
+        let b: u8 = @src![idx];
+        #push m!.pool! b;
+        i! += 1;
+    }
+    i;
+    off;
+    return Span { off: start, size: count };
+}
+
+export fn mod_push_inst(mut m: WasmModule, #t op: u32, #t imm0: u64, #t imm1: u64) u32 {
+    let idx: u32 = #conv<u32> (#len m!.insts!);
+    #push m!.insts! (Inst { op: op, imm0: imm0, imm1: imm1 });
+    return idx;
+}
+
+export fn mod_push_aux(mut m: WasmModule, #t val: u32) u32 {
+    let idx: u32 = #conv<u32> (#len m!.aux_u32!);
+    #push m!.aux_u32! val;
+    return idx;
+}
+
+export fn mod_add_custom(mut m: WasmModule, #t name: Span, #t bytes: Span, #t after_sec: u8) u32 {
+    let idx: u32 = #conv<u32> (#len m!.customs!);
+    #push m!.customs! (CustomDef { name: name, bytes: bytes, after_sec: after_sec });
+    return idx;
+}
+
+export fn mod_add_type(mut m: WasmModule, params: #tag<vec> [u8], results: #tag<vec> [u8]) u32 {
+    let p_off: u32 = #conv<u32> (#len m!.type_vals!);
+    let p_count: u32 = #conv<u32> (#len params!);
+    mut i: u32 = 0;
+    while (i! < p_count!) {
+        let v: u8 = @params![i!];
+        #push m!.type_vals! v;
+        i! += 1;
+    }
+    i;
+
+    let r_off: u32 = #conv<u32> (#len m!.type_vals!);
+    let r_count: u32 = #conv<u32> (#len results!);
+    mut j: u32 = 0;
+    while (j! < r_count!) {
+        let v: u8 = @results![j!];
+        #push m!.type_vals! v;
+        j! += 1;
+    }
+    j;
+
+    let idx: u32 = #conv<u32> (#len m!.types!);
+    #push m!.types! (FuncType {
+        param_off: p_off,
+        param_count: p_count,
+        result_off: r_off,
+        result_count: r_count,
+    });
+    return idx;
+}
+
+export fn mod_add_import(mut m: WasmModule, #t mod_name: Span, #t field_name: Span, #t kind: u8, #t idx: u32) u32 {
+    let imp_idx: u32 = #conv<u32> (#len m!.imports!);
+    #push m!.imports! (ImportDef {
+        mod_name: mod_name,
+        field_name: field_name,
+        kind: kind,
+        idx: idx,
+    });
+    return imp_idx;
+}
+
+export fn mod_add_table(mut m: WasmModule, #t elem_type: u8, #t has_max: bool, #t min: u32, #t max: u32) u32 {
+    let idx: u32 = #conv<u32> (#len m!.tables!);
+    #push m!.tables! (TableDef { elem_type: elem_type, has_max: has_max, min: min, max: max });
+    return idx;
+}
+
+export fn mod_add_memory(mut m: WasmModule, #t has_max: bool, #t min: u32, #t max: u32) u32 {
+    let idx: u32 = #conv<u32> (#len m!.memories!);
+    #push m!.memories! (MemoryDef { has_max: has_max, min: min, max: max });
+    return idx;
+}
+
+export fn mod_add_global(mut m: WasmModule, #t val_type: u8, #t mutable: bool, #t init_off: u32, #t init_count: u32) u32 {
+    let idx: u32 = #conv<u32> (#len m!.globals!);
+    #push m!.globals! (GlobalDef {
+        val_type: val_type,
+        mutable: mutable,
+        init_off: init_off,
+        init_count: init_count,
+    });
+    return idx;
+}
+
+export fn mod_add_export(mut m: WasmModule, #t name: Span, #t kind: u8, #t idx: u32) u32 {
+    let exp_idx: u32 = #conv<u32> (#len m!.exports!);
+    #push m!.exports! (ExportDef { name: name, kind: kind, idx: idx });
+    return exp_idx;
+}
+
+export fn mod_set_start(mut m: WasmModule, #t func_idx: u32) {
+    m!.has_start! = true;
+    m!.start_func! = func_idx;
+}
+
+export fn mod_add_elem(
+    mut m: WasmModule, #t flags: u32, #t table_idx: u32,
+    #t offset_off: u32, #t offset_count: u32, #t elem_kind: u8,
+    #t items_off: u32, #t items_count: u32
+) u32 {
+    let idx: u32 = #conv<u32> (#len m!.elems!);
+    #push m!.elems! (ElemDef {
+        flags: flags,
+        table_idx: table_idx,
+        offset_off: offset_off,
+        offset_count: offset_count,
+        elem_kind: elem_kind,
+        items_off: items_off,
+        items_count: items_count,
+    });
+    return idx;
+}
+
+export fn mod_add_data(
+    mut m: WasmModule, #t flags: u32, #t mem_idx: u32,
+    #t offset_off: u32, #t offset_count: u32, #t bytes: Span
+) u32 {
+    let idx: u32 = #conv<u32> (#len m!.data!);
+    #push m!.data! (DataDef {
+        flags: flags,
+        mem_idx: mem_idx,
+        offset_off: offset_off,
+        offset_count: offset_count,
+        bytes: bytes,
+    });
+    return idx;
+}
+
+
+export fn mod_begin_func(mut m: WasmModule, #t type_idx: u32) u32 {
+    let fn_idx: u32 = #conv<u32> (#len m!.funcs!);
+    let loc_off: u32 = #conv<u32> (#len m!.locals!);
+    let ins_off: u32 = #conv<u32> (#len m!.insts!);
+    #push m!.func_types! (@type_idx!);
+    #push m!.funcs! (FuncDef {
+        type_idx: type_idx,
+        local_off: loc_off,
+        local_count: 0,
+        inst_off: ins_off,
+        inst_count: 0,
+    });
+    return fn_idx;
+}
+
+export fn mod_func_add_locals(mut m: WasmModule, #t func_idx: u32, #t count: u32, #t val_type: u8) {
+    #push m!.locals! (LocalGroup { count: count, val_type: val_type });
+    m!.funcs![func_idx].local_count! += 1;
+}
+
+export fn mod_func_emit(mut m: WasmModule, #t func_idx: u32, #t op: u32, #t imm0: u64, #t imm1: u64) {
+    #push m!.insts! (Inst { op: op, imm0: imm0, imm1: imm1 });
+    m!.funcs![func_idx].inst_count! += 1;
+}

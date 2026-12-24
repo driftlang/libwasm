@@ -1,1 +1,17 @@
+import { compile_wat } from "./parse/parser.drift";
+import { decode_wasm } from "./decode/wasm_reader.drift";
+import { emit_wasm_module } from "./emit/wasm_builder.drift";
+import { WasmModule } from "./ir/module.drift";
 
+#wasm_export("compile_wat_js")
+export fn compile_wat_js(#t src: #tag<vec> [u8]) #tag<vec> [u8] {
+    return compile_wat(#t src!);
+}
+
+#wasm_export("roundtrip_wasm_js")
+export fn roundtrip_wasm_js(#t wasm_in: #tag<vec> [u8]) #tag<vec> [u8] {
+    let m: WasmModule = decode_wasm(#t wasm_in!);
+    let wasm_out: #tag<vec> [u8] = emit_wasm_module(m!);
+    m;
+    return wasm_out;
+}

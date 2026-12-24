@@ -1,0 +1,182 @@
+export struct ByteEmitter {
+    mut buf: #tag<vec> [u8],
+    mut pos: u32,
+}
+
+export fn emitter_new(#t init_cap: u32) ByteEmitter {
+    mut b: #tag<vec: 64> [u8] = [];
+    init_cap;
+    return ByteEmitter {
+        buf: b,
+        pos: 0,
+    };
+}
+
+export fn emitter_len(e: ByteEmitter) u32 {
+    let n: u32 = #conv<u32> (#len e!.buf!);
+    return n;
+}
+
+export fn emit_u8(mut e: ByteEmitter, #t val: u8) {
+    #push e!.buf! val;
+    e!.pos! += 1;
+}
+
+export fn emit_u16_le(mut e: ByteEmitter, #t val: u16) {
+    let b0: u8 = #conv<u8> (val! & 0x00ff);
+    let b1: u8 = #conv<u8> ((val >> 8) & 0x00ff);
+    #push e!.buf! b0;
+    #push e!.buf! b1;
+    e!.pos! += 2;
+}
+
+export fn emit_u32_le(mut e: ByteEmitter, #t val: u32) {
+    let b0: u8 = #conv<u8> (val! & 0xff);
+    let b1: u8 = #conv<u8> ((val! >> 8) & 0xff);
+    let b2: u8 = #conv<u8> ((val! >> 16) & 0xff);
+    let b3: u8 = #conv<u8> ((val >> 24) & 0xff);
+    #push e!.buf! b0;
+    #push e!.buf! b1;
+    #push e!.buf! b2;
+    #push e!.buf! b3;
+    e!.pos! += 4;
+}
+
+export fn emit_u64_le(mut e: ByteEmitter, #t val: u64) {
+    let lo: u32 = #conv<u32> (val! & 0xffffffff);
+    let hi: u32 = #conv<u32> ((val >> 32) & 0xffffffff);
+    emit_u32_le(e!, #t lo!);
+    emit_u32_le(e!, #t hi!);
+}
+
+export fn emit_bytes(mut e: ByteEmitter, src: #tag<vec> [u8]) {
+    let n: u32 = #conv<u32> (#len src!);
+    mut i: u32 = 0;
+    while (i! < n!) {
+        let b: u8 = #no_check_bounds src![i!];
+        #push e!.buf! b;
+        i! += 1;
+    }
+    e!.pos! += n;
+    i;
+}
+
+// Unsigned LEB128 (u32)
+export fn emit_uleb128_u32(mut e: ByteEmitter, #t val: u32) {
+    mut v: u32 = @val;
+    mut more: bool = true;
+    while (more!) {
+        let low7: u8 = #conv<u8> (v! & 0x7f);
+        v! >>= 7;
+        if (v! == 0) {
+            #push e!.buf! low7;
+            e!.pos! += 1;
+            more! = false;
+        } else {
+            let cont: u8 = low7 | 0x80;
+            #push e!.buf! cont;
+            e!.pos! += 1;
+        }
+    }
+    more;
+    v;
+}
+
+// Unsigned LEB128 (u64)
+export fn emit_uleb128_u64(mut e: ByteEmitter, #t val: u64) {
+    mut v: u64 = @val;
+    mut more: bool = true;
+    while (more!) {
+        let low7: u8 = #conv<u8> (v! & 0x7f);
+        v! >>= 7;
+        if (v! == 0) {
+            #push e!.buf! low7;
+            e!.pos! += 1;
+            more! = false;
+        } else {
+            let cont: u8 = low7 | 0x80;
+            #push e!.buf! cont;
+            e!.pos! += 1;
+        }
+    }
+    more;
+    v;
+}
+
+// Signed LEB128 (i32)
+export fn emit_sleb128_i32(mut e: ByteEmitter, #t val: i32) {
+    mut v: i32 = @val;
+    mut more: bool = true;
+    while (more!) {
+        let byte: u8 = #conv<u8> (v! & 0x7f);
+        v! >>= 7;
+        let sign_bit: bool = (byte! & 0x40) != 0;
+        let done_pos: bool = (v! == 0) && (!sign_bit!);
+        let done_neg: bool = (v! == -1) && sign_bit;
+        if (done_pos || done_neg) {
+            #push e!.buf! byte;
+            e!.pos! += 1;
+            more! = false;
+        } else {
+            let cont: u8 = byte | 0x80;
+            #push e!.buf! cont;
+            e!.pos! += 1;
+        }
+    }
+    more;
+    v;
+
+}
+
+// Signed LEB128 (i64)
+export fn emit_sleb128_i64(mut e: ByteEmitter, #t val: i64) {
+    mut v: i64 = @val;
+    mut more: bool = true;
+    while (more!) {
+        let byte: u8 = #conv<u8> (v! & 0x7f);
+        v! >>= 7;
+        let sign_bit: bool = (byte! & 0x40) != 0;
+        let done_pos: bool = (v! == 0) && (!sign_bit!);
+        let done_neg: bool = (v! == -1) && sign_bit;
+        if (done_pos || done_neg) {
+            #push e!.buf! byte;
+            e!.pos! += 1;
+            more! = false;
+        } else {
+            let cont: u8 = byte | 0x80;
+            #push e!.buf! cont;
+            e!.pos! += 1;
+        }
+    }
+    more;
+    v;
+}
+
+export fn patch_u32_le(mut e: ByteEmitter, #t offset: u32, #t val: u32) {
+    let b0: u8 = #conv<u8> (val! & 0xff);
+    let b1: u8 = #conv<u8> ((val! >> 8) & 0xff);
+    let b2: u8 = #conv<u8> ((val! >> 16) & 0xff);
+    let b3: u8 = #conv<u8> ((val >> 24) & 0xff);
+    e!.buf![offset!] = b0;
+    e!.buf![offset! + 1] = b1;
+    e!.buf![offset! + 2] = b2;
+    e!.buf![offset + 3] = b3;
+}
+
+export fn emit_wasm_header(mut e: ByteEmitter) {
+    // Magic: \0asm (0x00, 0x61, 0x73, 0x6d) + Version 1 (0x01, 0x00, 0x00, 0x00)
+    emit_u32_le(e!, 0x6d736100);
+    emit_u32_le(e!, 0x00000001);
+}
+
+export fn emit_section(mut e: ByteEmitter, #t section_id: u8, payload: #tag<vec> [u8]) {
+    let size: u32 = #conv<u32> (#len payload!);
+    emit_u8(e!, #t section_id!);
+    emit_uleb128_u32(e!, #t size!);
+    emit_bytes(e!, payload!);
+}
+
+export fn emitter_finish(e: ByteEmitter) #tag<vec> [u8] {
+    let out: #tag<vec> [u8] = e!.buf;
+    return out;
+}

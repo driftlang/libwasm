@@ -1,0 +1,1396 @@
+import {
+    pack8,
+    KIND_FUNC, KIND_TABLE, KIND_MEM, KIND_GLOBAL,
+    IMM_NONE, IMM_BLOCK, IMM_LABEL, IMM_BR_TABLE, IMM_FUNC_IDX,
+    IMM_CALL_INDIRECT, IMM_LOCAL_IDX, IMM_GLOBAL_IDX, IMM_MEMARG,
+    IMM_MEM_IDX, IMM_I32, IMM_I64, IMM_F32, IMM_F64, IMM_MEM_COPY,
+    IMM_TABLE_IDX, IMM_TABLE_PAIR, IMM_ELEM_TABLE, IMM_DATA_MEM,
+    IMM_IDX, IMM_V128, IMM_LANE, IMM_SHUFFLE
+} from "../data/opcodes.drift";
+import {
+    WasmModule, Span, Inst, FuncDef, FuncType, MemoryDef, TableDef, GlobalDef,
+    module_new, mod_push_inst, mod_push_aux,
+    mod_add_type, mod_add_import, mod_add_table, mod_add_memory,
+    mod_add_global, mod_add_export, mod_set_start, mod_add_elem,
+    mod_add_data, mod_begin_func, mod_func_add_locals, mod_func_emit
+} from "../ir/module.drift";
+import {
+    TokenStream, ts_len, ts_kind, ts_size, ts_off, ts_op, ts_val,
+    TOK_EOF, TOK_LPAREN, TOK_RPAREN, TOK_IDENT, TOK_INT, TOK_STR, TOK_OP, TOK_KW,
+    KW_MODULE, KW_FUNC, KW_PARAM, KW_RESULT, KW_LOCAL, KW_GLOBAL,
+    KW_MEMORY, KW_TABLE, KW_IMPORT, KW_EXPORT, KW_START, KW_ELEM,
+    KW_DATA, KW_TYPE, KW_OFFSET, KW_FUNCREF, KW_MUT,
+    lex
+} from "./lexer.drift";
+import { emit_wasm_module } from "../emit/wasm_builder.drift";
+
+let VAL_I32: u8       = 0x7F;
+let VAL_I64: u8       = 0x7E;
+let VAL_F32: u8       = 0x7D;
+let VAL_F64: u8       = 0x7C;
+let VAL_V128: u8      = 0x7B;
+let VAL_FUNCREF: u8   = 0x70;
+let VAL_EXTERNREF: u8 = 0x6F;
+let BLOCK_EMPTY: u8   = 0x40;
+
+let OP_BLOCK: u32 = (IMM_BLOCK << 24) | 0x02;
+let OP_LOOP: u32  = (IMM_BLOCK << 24) | 0x03;
+let OP_IF: u32    = (IMM_BLOCK << 24) | 0x04;
+let OP_ELSE: u32  = (IMM_NONE  << 24) | 0x05;
+let OP_END: u32   = (IMM_NONE  << 24) | 0x0B;
+
+let W_I32: u64       = pack8("i32");
+let W_I64: u64       = pack8("i64");
+let W_F32: u64       = pack8("f32");
+let W_F64: u64       = pack8("f64");
+let W_V128: u64      = pack8("v128");
+let W_FUNCREF: u64   = pack8("funcref");
+let W_EXTERNREF: u64 = pack8("externre");
+let W_THEN: u64      = pack8("then");
+
+struct ParseCtx {
+    ts: TokenStream,
+    src: #tag<vec> [u8],
+    mut pos: u32,
+    count: u32,
+    mut type_names: [u64: u32],
+    mut func_names: [u64: u32],
+    mut table_names: [u64: u32],
+    mut mem_names: [u64: u32],
+    mut global_names: [u64: u32],
+    mut sig_dedup: [u64: u32],
+    mut num_imp_funcs: u32,
+    mut num_imp_tables: u32,
+    mut num_imp_mems: u32,
+    mut num_imp_globals: u32,
+}
+
+fn cur_kind(p: ParseCtx) u8 {
+    if ((@(p!.pos!)) >= (@(p!.count!))) {
+        let eof: u8 = @TOK_EOF!;
+        return eof;
+    }
+    let idx: u32 = @(p!.pos!);
+    let k: u8 = ts_kind(p!.ts!, #t idx!);
+    return k;
+}
+
+fn cur_op(p: ParseCtx) u32 {
+    let idx: u32 = @(p!.pos!);
+    let v: u32 = ts_op(p!.ts!, #t idx!);
+    return v;
+}
+
+fn cur_val(p: ParseCtx) u64 {
+    let idx: u32 = @(p!.pos!);
+    let v: u64 = ts_val(p!.ts!, #t idx!);
+    return v;
+}
+
+fn cur_off(p: ParseCtx) u32 {
+    let idx: u32 = @(p!.pos!);
+    let v: u32 = ts_off(p!.ts!, #t idx!);
+    return v;
+}
+
+fn cur_size(p: ParseCtx) u32 {
+    let idx: u32 = @(p!.pos!);
+    let v: u32 = ts_size(p!.ts!, #t idx!);
+    return v;
+}
+
+fn next_is_kw(p: ParseCtx, #t kw: u32) bool {
+    let next_idx: u32 = (@(p!.pos!)) + 1;
+    if (next_idx! >= (@(p!.count!))) {
+        next_idx;
+        kw;
+        return false;
+    }
+    let idx_k: u32 = @next_idx!;
+    let nk: u8 = ts_kind(p!.ts!, #t idx_k!);
+    let nop: u32 = ts_op(p!.ts!, #t next_idx!);
+    return (nk == (@TOK_KW!)) && (nop == kw);
+}
+
+fn bump(mut p: ParseCtx) {
+    if ((@(p!.pos!)) < (@(p!.count!))) {
+        p!.pos! += 1;
+    }
+}
+
+fn is_lparen(p: ParseCtx) bool {
+    let k: u8 = cur_kind(p!);
+    let lp: u8 = @TOK_LPAREN!;
+    return k == lp;
+}
+
+fn is_rparen(p: ParseCtx) bool {
+    let k: u8 = cur_kind(p!);
+    let rp: u8 = @TOK_RPAREN!;
+    return k == rp;
+}
+
+fn is_kw(p: ParseCtx, #t kw: u32) bool {
+    let k: u8 = cur_kind(p!);
+    let tk_kw: u8 = @TOK_KW!;
+    if (k != tk_kw) {
+        kw;
+        return false;
+    }
+    let op: u32 = cur_op(p!);
+    return op == kw;
+}
+
+fn is_dollar_ident(p: ParseCtx) bool {
+    let k: u8 = cur_kind(p!);
+    let tk_id: u8 = @TOK_IDENT!;
+    if (k != tk_id) {
+        return false;
+    }
+    let off: u32 = cur_off(p!);
+    let b: u8 = #no_check_bounds p!.src![off!];
+    off;
+    return b == 0x24;
+}
+
+fn parse_valtype(mut p: ParseCtx) u8 {
+    let k: u8 = cur_kind(p!);
+    let tk_kw: u8 = @TOK_KW!;
+    if (k == tk_kw) {
+        let op: u32 = cur_op(p!);
+        if (op == (@KW_FUNCREF!)) {
+            bump(p!);
+            let fr: u8 = @VAL_FUNCREF!;
+            return fr;
+        }
+    }
+    let w: u64 = cur_val(p!);
+    bump(p!);
+    if (w! == (@W_I32!))       { w; let v: u8 = @VAL_I32!;       return v; }
+    if (w! == (@W_I64!))       { w; let v: u8 = @VAL_I64!;       return v; }
+    if (w! == (@W_F32!))       { w; let v: u8 = @VAL_F32!;       return v; }
+    if (w! == (@W_F64!))       { w; let v: u8 = @VAL_F64!;       return v; }
+    if (w! == (@W_V128!))      { w; let v: u8 = @VAL_V128!;      return v; }
+    if (w! == (@W_FUNCREF!))   { w; let v: u8 = @VAL_FUNCREF!;   return v; }
+    if (w! == (@W_EXTERNREF!)) { w; let v: u8 = @VAL_EXTERNREF!; return v; }
+    w;
+    let fallback: u8 = @VAL_I32!;
+    return fallback;
+}
+
+fn hex_nibble(b: u8) u8 {
+    if ((b! >= 48) && (b! <= 57)) {
+        let r: u8 = b! - 48;
+        return r;
+    }
+    if ((b! >= 97) && (b! <= 102)) {
+        let r: u8 = b! - 87;
+        return r;
+    }
+    if ((b! >= 65) && (b! <= 70)) {
+        let r: u8 = b! - 55;
+        return r;
+    }
+    return 0;
+}
+
+fn parse_intern_str(mut p: ParseCtx, mut m: WasmModule) Span {
+    let tok_off: u32 = cur_off(p!);
+    let tok_sz: u32 = cur_size(p!);
+    bump(p!);
+
+    let pool_start: u32 = #conv<u32> (#len m!.pool!);
+    if (tok_sz! < 2) {
+        tok_off;
+        tok_sz;
+        return Span { off: pool_start, size: 0 };
+    }
+
+    mut i: u32 = tok_off! + 1;
+    let end: u32 = tok_off! + tok_sz! - 1;
+    tok_off;
+    tok_sz;
+
+    while (i! < end!) {
+        let b: u8 = #no_check_bounds p!.src![i!];
+        if ((b! == 0x5c) && (i! + 1 < end!)) {
+            b;
+            let esc: u8 = #no_check_bounds p!.src![i! + 1];
+            if (esc! == 110) {
+                esc;
+                #push m!.pool! 0x0a;
+                i! += 2;
+            } else if (esc! == 116) {
+                esc;
+                #push m!.pool! 0x09;
+                i! += 2;
+            } else if (esc! == 114) {
+                esc;
+                #push m!.pool! 0x0d;
+                i! += 2;
+            } else if (esc! == 0x5c) {
+                esc;
+                #push m!.pool! 0x5c;
+                i! += 2;
+            } else if (esc! == 0x22) {
+                esc;
+                #push m!.pool! 0x22;
+                i! += 2;
+            } else if (esc! == 0x27) {
+                esc;
+                #push m!.pool! 0x27;
+                i! += 2;
+            } else if (i! + 2 < end!) {
+                let lo_b: u8 = #no_check_bounds p!.src![i! + 2];
+                let hi: u8 = hex_nibble(esc!);
+                let lo: u8 = hex_nibble(lo_b!);
+                esc;
+                lo_b;
+                let byte_val: u8 = (hi << 4) | lo;
+                #push m!.pool! byte_val;
+                i! += 3;
+            } else {
+                #push m!.pool! esc;
+                i! += 2;
+            }
+        } else {
+            #push m!.pool! b;
+            i! += 1;
+        }
+    }
+    i;
+    end;
+
+    let pool_end: u32 = #conv<u32> (#len m!.pool!);
+    let decoded_len: u32 = pool_end - pool_start!;
+    return Span { off: pool_start, size: decoded_len };
+}
+
+fn resolve_index(mut p: ParseCtx, map: [u64: u32]) u32 {
+    let k: u8 = cur_kind(p!);
+    let tk_int: u8 = @TOK_INT!;
+    if (k == tk_int) {
+        let v: u32 = #conv<u32> (cur_val(p!));
+        bump(p!);
+        return v;
+    }
+    let w: u64 = cur_val(p!);
+    bump(p!);
+    if (#has map! w!) {
+        let idx: u32 = @map![w];
+        return idx;
+    }
+    w;
+    return 0;
+}
+
+fn hash_sig(params: #tag<vec> [u8], results: #tag<vec> [u8]) u64 {
+    let pc: u32 = #conv<u32> (#len params!);
+    let rc: u32 = #conv<u32> (#len results!);
+    mut h: u64 = 14695981039346656037;
+    mut i: u32 = 0;
+    while (i! < pc!) {
+        let b: u64 = #conv<u64> (@params![i!]);
+        h! = (h! ^ b) * 1099511628211;
+        i! += 1;
+    }
+    i;
+    h! = (h! ^ 0xFF) * 1099511628211;
+    mut j: u32 = 0;
+    while (j! < rc!) {
+        let b: u64 = #conv<u64> (@results![j!]);
+        h! = (h! ^ b) * 1099511628211;
+        j! += 1;
+    }
+    j;
+    pc;
+    rc;
+    return h;
+}
+
+fn intern_sig(mut p: ParseCtx, mut m: WasmModule, params: #tag<vec> [u8], results: #tag<vec> [u8]) u32 {
+    let h: u64 = hash_sig(params!, results!);
+    if (#has p!.sig_dedup! h!) {
+        let existing: u32 = @p!.sig_dedup![h];
+        return existing;
+    }
+    let tidx: u32 = mod_add_type(m!, params!, results!);
+    let tidx_copy: u32 = @tidx!;
+    p!.sig_dedup![h] = tidx_copy;
+    return tidx;
+}
+
+fn parse_type_use(mut p: ParseCtx, mut m: WasmModule, mut local_names: [u64: u32], #t record_locals: bool) u32 {
+    mut has_explicit_type: bool = false;
+    mut explicit_type: u32 = 0;
+
+    let kw_t: u32 = @KW_TYPE!;
+    if (is_lparen(p!) && next_is_kw(p!, #t kw_t!)) {
+        bump(p!);
+        bump(p!);
+        explicit_type! = resolve_index(p!, p!.type_names!);
+        has_explicit_type! = true;
+        if (is_rparen(p!)) { bump(p!); }
+    }
+
+    mut params: #tag<vec: 16> [u8] = [];
+    mut results: #tag<vec: 8> [u8] = [];
+    mut local_slot: u32 = 0;
+
+    mut parsing_params: bool = true;
+    while (parsing_params! && is_lparen(p!)) {
+        let kw_p: u32 = @KW_PARAM!;
+        if (next_is_kw(p!, #t kw_p!)) {
+            bump(p!);
+            bump(p!);
+            if (is_dollar_ident(p!)) {
+                let pname: u64 = cur_val(p!);
+                bump(p!);
+                let vt: u8 = parse_valtype(p!);
+                #push params! vt;
+                if (record_locals!) {
+                    let slot_copy: u32 = @local_slot!;
+                    local_names![pname] = slot_copy;
+                } else {
+                    pname;
+                }
+                local_slot! += 1;
+            } else {
+                while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+                    let vt: u8 = parse_valtype(p!);
+                    #push params! vt;
+                    local_slot! += 1;
+                }
+            }
+            if (is_rparen(p!)) { bump(p!); }
+        } else {
+            parsing_params! = false;
+        }
+    }
+    parsing_params;
+    local_slot;
+    record_locals;
+
+    mut parsing_results: bool = true;
+    while (parsing_results! && is_lparen(p!)) {
+        let kw_r: u32 = @KW_RESULT!;
+        if (next_is_kw(p!, #t kw_r!)) {
+            bump(p!);
+            bump(p!);
+            while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+                let vt: u8 = parse_valtype(p!);
+                #push results! vt;
+            }
+            if (is_rparen(p!)) { bump(p!); }
+        } else {
+            parsing_results! = false;
+        }
+    }
+    parsing_results;
+
+    if (has_explicit_type) {
+        params;
+        results;
+        return explicit_type;
+    }
+
+    let tidx: u32 = intern_sig(p!, m!, params!, results!);
+    params;
+    results;
+    explicit_type;
+    return tidx;
+}
+
+fn parse_blocktype(mut p: ParseCtx) u8 {
+    let kw_r: u32 = @KW_RESULT!;
+    if (is_lparen(p!) && next_is_kw(p!, #t kw_r!)) {
+        bump(p!);
+        bump(p!);
+        let vt: u8 = parse_valtype(p!);
+        while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+            bump(p!);
+        }
+        if (is_rparen(p!)) { bump(p!); }
+        return vt;
+    }
+    return 0x40;
+}
+
+
+fn resolve_label(labels: #tag<vec> [u64], mut p: ParseCtx) u32 {
+    let k: u8 = cur_kind(p!);
+    let tk_int: u8 = @TOK_INT!;
+    if (k == tk_int) {
+        let d: u32 = #conv<u32> (cur_val(p!));
+        bump(p!);
+        return d;
+    }
+    let target: u64 = cur_val(p!);
+    bump(p!);
+    let n: u32 = #conv<u32> (#len labels!);
+    mut i: u32 = 0;
+    while (i! < n!) {
+        let idx: u32 = n! - 1 - i!;
+        let lbl: u64 = @labels![idx];
+        if (lbl == target!) {
+            target;
+            n;
+            let depth: u32 = @i!;
+            i;
+            return depth;
+        }
+        i! += 1;
+    }
+    i;
+    n;
+    target;
+    return 0;
+}
+fn parse_memarg_and_emit(mut p: ParseCtx, mut m: WasmModule, #t fn_idx: u32, #t op: u32) {
+    mut offset: u64 = 0;
+    mut align_log2: u64 = 0;
+
+    mut checking: bool = true;
+    while (checking! && ((cur_kind(p!)) == (@TOK_IDENT!))) {
+        let off: u32 = cur_off(p!);
+        let sz: u32 = cur_size(p!);
+        if ((sz! > 7) && ((#no_check_bounds p!.src![off!]) == 111) && ((#no_check_bounds p!.src![off! + 6]) == 61)) {
+            mut num_i: u32 = off! + 7;
+            let num_end: u32 = off! + sz!;
+            mut v: u64 = 0;
+            while (num_i! < num_end!) {
+                let ch: u8 = #no_check_bounds p!.src![num_i!];
+                if ((ch! >= 48) && (ch! <= 57)) {
+                    v! = (v! * 10) + (#conv<u64> (ch - 48));
+                } else {
+                    ch;
+                }
+                num_i! += 1;
+            }
+            num_i;
+            num_end;
+            offset! = v;
+            bump(p!);
+        } else if ((sz! > 6) && ((#no_check_bounds p!.src![off!]) == 97) && ((#no_check_bounds p!.src![off! + 5]) == 61)) {
+            mut num_i: u32 = off! + 6;
+            let num_end: u32 = off! + sz!;
+            mut v: u32 = 0;
+            while (num_i! < num_end!) {
+                let ch: u8 = #no_check_bounds p!.src![num_i!];
+                if ((ch! >= 48) && (ch! <= 57)) {
+                    v! = (v! * 10) + (#conv<u32> (ch - 48));
+                } else {
+                    ch;
+                }
+                num_i! += 1;
+            }
+            num_i;
+            num_end;
+            if (v! > 0) {
+                align_log2! = #conv<u64> (#ctz v);
+            } else {
+                v;
+            }
+            bump(p!);
+        } else {
+            checking! = false;
+        }
+        off;
+        sz;
+    }
+    checking;
+
+    mod_func_emit(m!, #t fn_idx!, #t op!, #t align_log2!, #t offset!);
+}
+
+fn emit_op_with_imms(
+    mut p: ParseCtx, mut m: WasmModule, #t fn_idx: u32,
+    #t op: u32, local_names: [u64: u32], labels: #tag<vec> [u64]
+) {
+    let imm_kind: u8 = #conv<u8> ((op! >> 24) & 0xFF);
+
+    if ((imm_kind! == (@IMM_NONE!)) || (imm_kind! == (@IMM_MEM_IDX!)) || (imm_kind! == (@IMM_MEM_COPY!))) {
+        imm_kind;
+        mod_func_emit(m!, #t fn_idx!, #t op!, 0, 0);
+    } else if (imm_kind! == (@IMM_LOCAL_IDX!)) {
+        imm_kind;
+        let idx: u64 = #conv<u64> (resolve_index(p!, local_names!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t idx!, 0);
+    } else if (imm_kind! == (@IMM_GLOBAL_IDX!)) {
+        imm_kind;
+        let idx: u64 = #conv<u64> (resolve_index(p!, p!.global_names!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t idx!, 0);
+    } else if (imm_kind! == (@IMM_FUNC_IDX!)) {
+        imm_kind;
+        let idx: u64 = #conv<u64> (resolve_index(p!, p!.func_names!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t idx!, 0);
+    } else if ((imm_kind! == (@IMM_TABLE_IDX!)) || (imm_kind! == (@IMM_IDX!))) {
+        imm_kind;
+        let idx: u64 = #conv<u64> (resolve_index(p!, p!.table_names!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t idx!, 0);
+    } else if (imm_kind! == (@IMM_TABLE_PAIR!)) {
+        imm_kind;
+        let t0: u64 = #conv<u64> (resolve_index(p!, p!.table_names!));
+        let t1: u64 = #conv<u64> (resolve_index(p!, p!.table_names!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t t0!, #t t1!);
+    } else if (imm_kind! == (@IMM_CALL_INDIRECT!)) {
+        imm_kind;
+        mut tidx: u32 = 0;
+        mut tbl: u32 = 0;
+        if ((cur_kind(p!)) == (@TOK_INT!)) {
+            tbl! = #conv<u32> (cur_val(p!));
+            bump(p!);
+        } else if (is_dollar_ident(p!)) {
+            tbl! = resolve_index(p!, p!.table_names!);
+        }
+        if (is_lparen(p!)) {
+            mut dummy_locs: [u64: u32] = [:];
+            tidx! = parse_type_use(p!, m!, dummy_locs!, false);
+            dummy_locs;
+        }
+        let t_u64: u64 = #conv<u64> tidx;
+        let tbl_u64: u64 = #conv<u64> tbl;
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t t_u64!, #t tbl_u64!);
+    } else if (imm_kind! == (@IMM_LABEL!)) {
+        imm_kind;
+        let depth: u64 = #conv<u64> (resolve_label(labels!, p!));
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t depth!, 0);
+    } else if (imm_kind! == (@IMM_BR_TABLE!)) {
+        imm_kind;
+        let aux_off: u64 = #conv<u64> (#len m!.aux_u32!);
+        mut cnt: u64 = 0;
+        while (((cur_kind(p!)) == (@TOK_INT!)) || ((cur_kind(p!)) == (@TOK_IDENT!))) {
+            let d: u32 = resolve_label(labels!, p!);
+            let pushed_idx: u32 = mod_push_aux(m!, #t d!);
+            pushed_idx;
+            cnt! += 1;
+        }
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t aux_off!, #t cnt!);
+    } else if (imm_kind! == (@IMM_MEMARG!)) {
+        imm_kind;
+        parse_memarg_and_emit(p!, m!, #t fn_idx!, #t op!);
+    } else if ((imm_kind! == (@IMM_I32!)) || (imm_kind! == (@IMM_I64!)) || (imm_kind! == (@IMM_F32!)) || (imm_kind! == (@IMM_F64!))) {
+        imm_kind;
+        let iv: u64 = cur_val(p!);
+        bump(p!);
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t iv!, 0);
+    } else if (imm_kind! == (@IMM_LANE!)) {
+        imm_kind;
+        let lane: u64 = cur_val(p!);
+        bump(p!);
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t lane!, 0);
+    } else if (imm_kind! == (@IMM_DATA_MEM!)) {
+        imm_kind;
+        let seg: u64 = cur_val(p!);
+        bump(p!);
+        mod_func_emit(m!, #t fn_idx!, #t op!, #t seg!, 0);
+    } else {
+        imm_kind;
+        mod_func_emit(m!, #t fn_idx!, #t op!, 0, 0);
+    }
+}
+
+fn parse_instr_seq(
+    mut p: ParseCtx, mut m: WasmModule, #t fn_idx: u32,
+    local_names: [u64: u32], mut labels: #tag<vec> [u64]
+) {
+    while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+        if (is_lparen(p!)) {
+            bump(p!);
+            let k: u8 = cur_kind(p!);
+            if (k == (@TOK_OP!)) {
+                let op: u32 = cur_op(p!);
+                let raw_op: u32 = op! & 0xFFFF;
+                bump(p!);
+                if ((raw_op! == 0x02) || (raw_op! == 0x03)) {
+                    op;
+                    mut lbl_w: u64 = 0;
+                    if (is_dollar_ident(p!)) {
+                        lbl_w! = cur_val(p!);
+                        bump(p!);
+                    }
+                    let bt: u64 = #conv<u64> (parse_blocktype(p!));
+                    let blk_op: u32 = ((#conv<u32> (@IMM_BLOCK!)) << 24) | raw_op;
+                    let fn_c: u32 = @fn_idx!;
+                    mod_func_emit(m!, #t fn_c!, #t blk_op!, #t bt!, 0);
+                    #push labels! lbl_w;
+                    let fn_c2: u32 = @fn_idx!;
+                    parse_instr_seq(p!, m!, #t fn_c2!, local_names!, labels!);
+                    let popped: u64 = #pop labels!;
+                    popped;
+                    let fn_c3: u32 = @fn_idx!;
+                    let end_op: u32 = @OP_END!;
+                    mod_func_emit(m!, #t fn_c3!, #t end_op!, 0, 0);
+                    if (is_rparen(p!)) { bump(p!); }
+                } else if (raw_op! == 0x04) {
+                    op;
+                    raw_op;
+                    mut lbl_w: u64 = 0;
+                    if (is_dollar_ident(p!)) {
+                        lbl_w! = cur_val(p!);
+                        bump(p!);
+                    }
+                    let bt: u64 = #conv<u64> (parse_blocktype(p!));
+                    mut scanning_cond: bool = true;
+                    while (scanning_cond! && is_lparen(p!)) {
+                        let next_idx: u32 = (@(p!.pos!)) + 1;
+                        if (next_idx! < (@(p!.count!))) {
+                            let nw: u64 = ts_val(p!.ts!, #t next_idx!);
+                            if (nw == (@W_THEN!)) {
+                                scanning_cond! = false;
+                            } else {
+                                let fn_cond: u32 = @fn_idx!;
+                                parse_single_folded(p!, m!, #t fn_cond!, local_names!, labels!);
+                            }
+                        } else {
+                            next_idx;
+                            scanning_cond! = false;
+                        }
+                    }
+                    scanning_cond;
+
+                    let fn_if: u32 = @fn_idx!;
+                    let if_op: u32 = ((#conv<u32> (@IMM_BLOCK!)) << 24) | 0x04;
+                    mod_func_emit(m!, #t fn_if!, #t if_op!, #t bt!, 0);
+                    #push labels! lbl_w;
+
+                    if (is_lparen(p!)) {
+                        bump(p!);
+                        bump(p!);
+                        let fn_then: u32 = @fn_idx!;
+                        parse_instr_seq(p!, m!, #t fn_then!, local_names!, labels!);
+                        if (is_rparen(p!)) { bump(p!); }
+                    }
+                    if (is_lparen(p!)) {
+                        bump(p!);
+                        bump(p!);
+                        let fn_else: u32 = @fn_idx!;
+                        let else_op: u32 = @OP_ELSE!;
+                        mod_func_emit(m!, #t fn_else!, #t else_op!, 0, 0);
+                        let fn_else2: u32 = @fn_idx!;
+                        parse_instr_seq(p!, m!, #t fn_else2!, local_names!, labels!);
+                        if (is_rparen(p!)) { bump(p!); }
+                    }
+                    let popped: u64 = #pop labels!;
+                    popped;
+                    let fn_end: u32 = @fn_idx!;
+                    let end_op: u32 = @OP_END!;
+                    mod_func_emit(m!, #t fn_end!, #t end_op!, 0, 0);
+                    if (is_rparen(p!)) { bump(p!); }
+                } else {
+                    raw_op;
+                    let pre_len: u32 = #conv<u32> (#len m!.insts!);
+                    let fn_tmp: u32 = @fn_idx!;
+                    emit_op_with_imms(p!, m!, #t fn_tmp!, #t op!, local_names!, labels!);
+                    let saved_op: u32 = @(m!.insts![pre_len!].op!);
+                    let saved_i0: u64 = @(m!.insts![pre_len!].imm0!);
+                    let saved_i1: u64 = @(m!.insts![pre_len!].imm1!);
+                    let popped_tmp = #pop m!.insts!;
+                    popped_tmp;
+                    m!.funcs![fn_idx!].inst_count! -= 1;
+                    pre_len;
+
+                    let fn_ch: u32 = @fn_idx!;
+                    parse_instr_seq(p!, m!, #t fn_ch!, local_names!, labels!);
+                    if (is_rparen(p!)) { bump(p!); }
+
+                    let fn_emit: u32 = @fn_idx!;
+                    mod_func_emit(m!, #t fn_emit!, #t saved_op!, #t saved_i0!, #t saved_i1!);
+                }
+            } else {
+                while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+                    bump(p!);
+                }
+                if (is_rparen(p!)) { bump(p!); }
+            }
+        } else if ((cur_kind(p!)) == (@TOK_OP!)) {
+            let op: u32 = cur_op(p!);
+            let raw_op: u32 = op! & 0xFFFF;
+            bump(p!);
+            if ((raw_op! == 0x02) || (raw_op! == 0x03) || (raw_op! == 0x04)) {
+                op;
+                mut lbl_w: u64 = 0;
+                if (is_dollar_ident(p!)) {
+                    lbl_w! = cur_val(p!);
+                    bump(p!);
+                }
+                let bt: u64 = #conv<u64> (parse_blocktype(p!));
+                let blk_op: u32 = ((#conv<u32> (@IMM_BLOCK!)) << 24) | raw_op;
+                let fn_c: u32 = @fn_idx!;
+                mod_func_emit(m!, #t fn_c!, #t blk_op!, #t bt!, 0);
+                #push labels! lbl_w;
+            } else if (raw_op! == 0x0B) {
+                raw_op;
+                if ((#len labels!) > 0) {
+                    let popped: u64 = #pop labels!;
+                    popped;
+                }
+                let fn_c: u32 = @fn_idx!;
+                mod_func_emit(m!, #t fn_c!, #t op!, 0, 0);
+            } else {
+                raw_op;
+                let fn_c: u32 = @fn_idx!;
+                emit_op_with_imms(p!, m!, #t fn_c!, #t op!, local_names!, labels!);
+            }
+        } else {
+            bump(p!);
+        }
+    }
+    fn_idx;
+}
+
+
+fn parse_single_folded(
+    mut p: ParseCtx, mut m: WasmModule, #t fn_idx: u32,
+    local_names: [u64: u32], mut labels: #tag<vec> [u64]
+) {
+    if (!is_lparen(p!)) {
+        fn_idx;
+        return;
+    }
+    bump(p!);
+    if ((cur_kind(p!)) == (@TOK_OP!)) {
+        let op: u32 = cur_op(p!);
+        bump(p!);
+        let pre_len: u32 = #conv<u32> (#len m!.insts!);
+        let fn_tmp: u32 = @fn_idx!;
+        emit_op_with_imms(p!, m!, #t fn_tmp!, #t op!, local_names!, labels!);
+        let saved_op: u32 = @(m!.insts![pre_len!].op!);
+        let saved_i0: u64 = @(m!.insts![pre_len!].imm0!);
+        let saved_i1: u64 = @(m!.insts![pre_len!].imm1!);
+        let popped_tmp = #pop m!.insts!;
+        popped_tmp;
+        m!.funcs![fn_idx!].inst_count! -= 1;
+        pre_len;
+
+        let fn_ch: u32 = @fn_idx!;
+        parse_instr_seq(p!, m!, #t fn_ch!, local_names!, labels!);
+        if (is_rparen(p!)) { bump(p!); }
+
+        let fn_emit: u32 = @fn_idx!;
+        mod_func_emit(m!, #t fn_emit!, #t saved_op!, #t saved_i0!, #t saved_i1!);
+    } else {
+        while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+            bump(p!);
+        }
+        if (is_rparen(p!)) { bump(p!); }
+    }
+    fn_idx;
+}
+
+fn parse_const_expr(mut p: ParseCtx, mut m: WasmModule) Span {
+    let start_off: u32 = #conv<u32> (#len m!.insts!);
+    if (is_lparen(p!)) {
+        bump(p!);
+        let kw_off: u32 = @KW_OFFSET!;
+        if (is_kw(p!, #t kw_off!)) {
+            bump(p!);
+        }
+        while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+            if ((cur_kind(p!)) == (@TOK_OP!)) {
+                let op: u32 = cur_op(p!);
+                bump(p!);
+                let imm_kind: u8 = #conv<u8> ((op! >> 24) & 0xFF);
+                if (imm_kind! == (@IMM_GLOBAL_IDX!)) {
+                    imm_kind;
+                    let gidx: u64 = #conv<u64> (resolve_index(p!, p!.global_names!));
+                    let _i: u32 = mod_push_inst(m!, #t op!, #t gidx!, 0);
+                    _i;
+                } else if (imm_kind! == (@IMM_FUNC_IDX!)) {
+                    imm_kind;
+                    let fidx: u64 = #conv<u64> (resolve_index(p!, p!.func_names!));
+                    let _i: u32 = mod_push_inst(m!, #t op!, #t fidx!, 0);
+                    _i;
+                } else if ((imm_kind! == (@IMM_I32!)) || (imm_kind! == (@IMM_I64!)) || (imm_kind! == (@IMM_F32!)) || (imm_kind! == (@IMM_F64!))) {
+                    imm_kind;
+                    let iv: u64 = cur_val(p!);
+                    bump(p!);
+                    let _i: u32 = mod_push_inst(m!, #t op!, #t iv!, 0);
+                    _i;
+                } else {
+                    imm_kind;
+                    let _i: u32 = mod_push_inst(m!, #t op!, 0, 0);
+                    _i;
+                }
+            } else {
+                bump(p!);
+            }
+        }
+        if (is_rparen(p!)) { bump(p!); }
+    } else if ((cur_kind(p!)) == (@TOK_OP!)) {
+        let op: u32 = cur_op(p!);
+        bump(p!);
+        let iv: u64 = cur_val(p!);
+        bump(p!);
+        let _i: u32 = mod_push_inst(m!, #t op!, #t iv!, 0);
+        _i;
+    }
+    let end_off: u32 = #conv<u32> (#len m!.insts!);
+    let cnt: u32 = end_off - start_off!;
+    return Span { off: start_off, size: cnt };
+}
+
+fn parse_func(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let func_idx: u32 = (@(p!.num_imp_funcs!)) + (#conv<u32> (#len m!.funcs!));
+
+    if (is_dollar_ident(p!)) {
+        let fname: u64 = cur_val(p!);
+        bump(p!);
+        let fcopy: u32 = @func_idx!;
+        p!.func_names![fname] = fcopy;
+    }
+
+    mut parsing_exports: bool = true;
+    while (parsing_exports! && is_lparen(p!)) {
+        let kw_e: u32 = @KW_EXPORT!;
+        if (next_is_kw(p!, #t kw_e!)) {
+            bump(p!);
+            bump(p!);
+            let exp_name: Span = parse_intern_str(p!, m!);
+            let kf: u8 = @KIND_FUNC!;
+            let fidx_c: u32 = @func_idx!;
+            let _e: u32 = mod_add_export(m!, #t exp_name!, #t kf!, #t fidx_c!);
+            _e;
+            if (is_rparen(p!)) { bump(p!); }
+        } else {
+            parsing_exports! = false;
+        }
+    }
+    parsing_exports;
+
+    mut local_names: [u64: u32] = [:];
+    let type_idx: u32 = parse_type_use(p!, m!, local_names!, true);
+    let type_idx_c: u32 = @type_idx!;
+    let def_idx: u32 = mod_begin_func(m!, #t type_idx_c!);
+    func_idx;
+
+    mut next_local: u32 = @(m!.types![type_idx!].param_count!);
+    type_idx;
+
+    mut parsing_locals: bool = true;
+    while (parsing_locals! && is_lparen(p!)) {
+        let kw_l: u32 = @KW_LOCAL!;
+        if (next_is_kw(p!, #t kw_l!)) {
+            bump(p!);
+            bump(p!);
+            if (is_dollar_ident(p!)) {
+                let lname: u64 = cur_val(p!);
+                bump(p!);
+                let vt: u8 = parse_valtype(p!);
+                let slot_c: u32 = @next_local!;
+                local_names![lname] = slot_c;
+                let def_c: u32 = @def_idx!;
+                mod_func_add_locals(m!, #t def_c!, 1, #t vt!);
+                next_local! += 1;
+            } else {
+                while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+                    let vt: u8 = parse_valtype(p!);
+                    let def_c: u32 = @def_idx!;
+                    mod_func_add_locals(m!, #t def_c!, 1, #t vt!);
+                    next_local! += 1;
+                }
+            }
+            if (is_rparen(p!)) { bump(p!); }
+        } else {
+            parsing_locals! = false;
+        }
+    }
+    parsing_locals;
+    next_local;
+
+    mut labels: #tag<vec: 16> [u64] = [];
+    let def_body: u32 = @def_idx!;
+    parse_instr_seq(p!, m!, #t def_body!, local_names!, labels!);
+    local_names;
+    labels;
+    def_idx;
+
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_type_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    mut has_name: bool = false;
+    mut tname: u64 = 0;
+    if (is_dollar_ident(p!)) {
+        tname! = cur_val(p!);
+        has_name! = true;
+        bump(p!);
+    }
+    if (is_lparen(p!)) {
+        bump(p!);
+        let kw_f: u32 = @KW_FUNC!;
+        if (is_kw(p!, #t kw_f!)) { bump(p!); }
+        mut dummy: [u64: u32] = [:];
+        let tidx: u32 = parse_type_use(p!, m!, dummy!, false);
+        dummy;
+        if (has_name) {
+            let tidx_c: u32 = @tidx!;
+            p!.type_names![tname] = tidx_c;
+        } else {
+            tname;
+        }
+        tidx;
+        if (is_rparen(p!)) { bump(p!); }
+    } else {
+        has_name;
+        tname;
+    }
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_import_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let mod_name: Span = parse_intern_str(p!, m!);
+    let field_name: Span = parse_intern_str(p!, m!);
+
+    if (is_lparen(p!)) {
+        bump(p!);
+        let kw_f: u32 = @KW_FUNC!;
+        let kw_m: u32 = @KW_MEMORY!;
+        let kw_t: u32 = @KW_TABLE!;
+        let kw_g: u32 = @KW_GLOBAL!;
+        if (is_kw(p!, #t kw_f!)) {
+            kw_m; kw_t; kw_g;
+            bump(p!);
+            let fidx: u32 = @(p!.num_imp_funcs!);
+            if (is_dollar_ident(p!)) {
+                let w: u64 = cur_val(p!);
+                bump(p!);
+                let fc: u32 = @fidx!;
+                p!.func_names![w] = fc;
+            }
+            mut dummy: [u64: u32] = [:];
+            let tidx: u32 = parse_type_use(p!, m!, dummy!, false);
+            dummy;
+            let kf: u8 = @KIND_FUNC!;
+            let _i: u32 = mod_add_import(m!, #t mod_name!, #t field_name!, #t kf!, #t tidx!);
+            _i;
+            fidx;
+            p!.num_imp_funcs! += 1;
+        } else if (is_kw(p!, #t kw_m!)) {
+            kw_t; kw_g;
+            bump(p!);
+            let midx: u32 = @(p!.num_imp_mems!);
+            if (is_dollar_ident(p!)) {
+                let w: u64 = cur_val(p!);
+                bump(p!);
+                let mc: u32 = @midx!;
+                p!.mem_names![w] = mc;
+            }
+            let min_p: u32 = #conv<u32> (cur_val(p!));
+            bump(p!);
+            mut has_max: bool = false;
+            mut max_p: u32 = 0;
+            if ((cur_kind(p!)) == (@TOK_INT!)) {
+                has_max! = true;
+                max_p! = #conv<u32> (cur_val(p!));
+                bump(p!);
+            }
+            let added_m: u32 = mod_add_memory(m!, #t has_max!, #t min_p!, #t max_p!);
+            let km: u8 = @KIND_MEM!;
+            let _i: u32 = mod_add_import(m!, #t mod_name!, #t field_name!, #t km!, #t added_m!);
+            _i;
+            midx;
+            p!.num_imp_mems! += 1;
+        } else if (is_kw(p!, #t kw_t!)) {
+            kw_g;
+            bump(p!);
+            let tidx: u32 = @(p!.num_imp_tables!);
+            if (is_dollar_ident(p!)) {
+                let w: u64 = cur_val(p!);
+                bump(p!);
+                let tc: u32 = @tidx!;
+                p!.table_names![w] = tc;
+            }
+            let min_t: u32 = #conv<u32> (cur_val(p!));
+            bump(p!);
+            mut has_max: bool = false;
+            mut max_t: u32 = 0;
+            if ((cur_kind(p!)) == (@TOK_INT!)) {
+                has_max! = true;
+                max_t! = #conv<u32> (cur_val(p!));
+                bump(p!);
+            }
+            let et: u8 = parse_valtype(p!);
+            let added_t: u32 = mod_add_table(m!, #t et!, #t has_max!, #t min_t!, #t max_t!);
+            let kt: u8 = @KIND_TABLE!;
+            let _i: u32 = mod_add_import(m!, #t mod_name!, #t field_name!, #t kt!, #t added_t!);
+            _i;
+            tidx;
+            p!.num_imp_tables! += 1;
+        } else if (is_kw(p!, #t kw_g!)) {
+            bump(p!);
+            let gidx: u32 = @(p!.num_imp_globals!);
+            if (is_dollar_ident(p!)) {
+                let w: u64 = cur_val(p!);
+                bump(p!);
+                let gc: u32 = @gidx!;
+                p!.global_names![w] = gc;
+            }
+            mut is_mut: bool = false;
+            mut vt: u8 = @VAL_I32!;
+            if (is_lparen(p!)) {
+                bump(p!);
+                let kw_mut: u32 = @KW_MUT!;
+                if (is_kw(p!, #t kw_mut!)) {
+                    is_mut! = true;
+                    bump(p!);
+                }
+                vt! = parse_valtype(p!);
+                if (is_rparen(p!)) { bump(p!); }
+            } else {
+                vt! = parse_valtype(p!);
+            }
+            let added_g: u32 = mod_add_global(m!, #t vt!, #t is_mut!, 0, 0);
+            let kg: u8 = @KIND_GLOBAL!;
+            let _i: u32 = mod_add_import(m!, #t mod_name!, #t field_name!, #t kg!, #t added_g!);
+            _i;
+            gidx;
+            p!.num_imp_globals! += 1;
+        } else {
+            mod_name;
+            field_name;
+        }
+        while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+            bump(p!);
+        }
+        if (is_rparen(p!)) { bump(p!); }
+    } else {
+        mod_name;
+        field_name;
+    }
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_memory_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let mem_idx: u32 = (@(p!.num_imp_mems!)) + (#conv<u32> (#len m!.memories!));
+    if (is_dollar_ident(p!)) {
+        let w: u64 = cur_val(p!);
+        bump(p!);
+        let mc: u32 = @mem_idx!;
+        p!.mem_names![w] = mc;
+    }
+    let kw_e: u32 = @KW_EXPORT!;
+    if (is_lparen(p!) && next_is_kw(p!, #t kw_e!)) {
+        bump(p!);
+        bump(p!);
+        let exp_name: Span = parse_intern_str(p!, m!);
+        let km: u8 = @KIND_MEM!;
+        let mc: u32 = @mem_idx!;
+        let _e: u32 = mod_add_export(m!, #t exp_name!, #t km!, #t mc!);
+        _e;
+        if (is_rparen(p!)) { bump(p!); }
+    }
+    mem_idx;
+
+    let min_p: u32 = #conv<u32> (cur_val(p!));
+    bump(p!);
+    mut has_max: bool = false;
+    mut max_p: u32 = 0;
+    if ((cur_kind(p!)) == (@TOK_INT!)) {
+        has_max! = true;
+        max_p! = #conv<u32> (cur_val(p!));
+        bump(p!);
+    }
+    let _m: u32 = mod_add_memory(m!, #t has_max!, #t min_p!, #t max_p!);
+    _m;
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_table_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let tbl_idx: u32 = (@(p!.num_imp_tables!)) + (#conv<u32> (#len m!.tables!));
+    if (is_dollar_ident(p!)) {
+        let w: u64 = cur_val(p!);
+        bump(p!);
+        let tc: u32 = @tbl_idx!;
+        p!.table_names![w] = tc;
+    }
+    tbl_idx;
+    let min_t: u32 = #conv<u32> (cur_val(p!));
+    bump(p!);
+    mut has_max: bool = false;
+    mut max_t: u32 = 0;
+    if ((cur_kind(p!)) == (@TOK_INT!)) {
+        has_max! = true;
+        max_t! = #conv<u32> (cur_val(p!));
+        bump(p!);
+    }
+    let et: u8 = parse_valtype(p!);
+    let _t: u32 = mod_add_table(m!, #t et!, #t has_max!, #t min_t!, #t max_t!);
+    _t;
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_global_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let g_idx: u32 = (@(p!.num_imp_globals!)) + (#conv<u32> (#len m!.globals!));
+    if (is_dollar_ident(p!)) {
+        let w: u64 = cur_val(p!);
+        bump(p!);
+        let gc: u32 = @g_idx!;
+        p!.global_names![w] = gc;
+    }
+    g_idx;
+
+    mut is_mut: bool = false;
+    mut vt: u8 = @VAL_I32!;
+    if (is_lparen(p!)) {
+        bump(p!);
+        let kw_mut: u32 = @KW_MUT!;
+        if (is_kw(p!, #t kw_mut!)) {
+            is_mut! = true;
+            bump(p!);
+        }
+        vt! = parse_valtype(p!);
+        if (is_rparen(p!)) { bump(p!); }
+    } else {
+        vt! = parse_valtype(p!);
+    }
+
+    let init_sp: Span = parse_const_expr(p!, m!);
+    let i_off: u32 = @(init_sp!.off!);
+    let i_cnt: u32 = @(init_sp!.size!);
+    init_sp;
+    let _g: u32 = mod_add_global(m!, #t vt!, #t is_mut!, #t i_off!, #t i_cnt!);
+    _g;
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_export_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let exp_name: Span = parse_intern_str(p!, m!);
+    if (is_lparen(p!)) {
+        bump(p!);
+        let kw_f: u32 = @KW_FUNC!;
+        let kw_m: u32 = @KW_MEMORY!;
+        let kw_t: u32 = @KW_TABLE!;
+        let kw_g: u32 = @KW_GLOBAL!;
+        if (is_kw(p!, #t kw_f!)) {
+            kw_m; kw_t; kw_g;
+            bump(p!);
+            let idx: u32 = resolve_index(p!, p!.func_names!);
+            let kf: u8 = @KIND_FUNC!;
+            let _e: u32 = mod_add_export(m!, #t exp_name!, #t kf!, #t idx!);
+            _e;
+        } else if (is_kw(p!, #t kw_m!)) {
+            kw_t; kw_g;
+            bump(p!);
+            let idx: u32 = resolve_index(p!, p!.mem_names!);
+            let km: u8 = @KIND_MEM!;
+            let _e: u32 = mod_add_export(m!, #t exp_name!, #t km!, #t idx!);
+            _e;
+        } else if (is_kw(p!, #t kw_t!)) {
+            kw_g;
+            bump(p!);
+            let idx: u32 = resolve_index(p!, p!.table_names!);
+            let kt: u8 = @KIND_TABLE!;
+            let _e: u32 = mod_add_export(m!, #t exp_name!, #t kt!, #t idx!);
+            _e;
+        } else if (is_kw(p!, #t kw_g!)) {
+            bump(p!);
+            let idx: u32 = resolve_index(p!, p!.global_names!);
+            let kg: u8 = @KIND_GLOBAL!;
+            let _e: u32 = mod_add_export(m!, #t exp_name!, #t kg!, #t idx!);
+            _e;
+        } else {
+            exp_name;
+        }
+        if (is_rparen(p!)) { bump(p!); }
+    } else {
+        exp_name;
+    }
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_start_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    let fidx: u32 = resolve_index(p!, p!.func_names!);
+    mod_set_start(m!, #t fidx!);
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_data_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    if (is_dollar_ident(p!)) { bump(p!); }
+
+    mut flags: u32 = 1;
+    mut mem_idx: u32 = 0;
+    mut off_start: u32 = 0;
+    mut off_cnt: u32 = 0;
+
+    if (is_lparen(p!)) {
+        flags! = 0;
+        let sp: Span = parse_const_expr(p!, m!);
+        off_start! = @(sp!.off!);
+        off_cnt! = @(sp!.size!);
+        sp;
+    }
+
+    let bytes_start: u32 = #conv<u32> (#len m!.pool!);
+    while ((cur_kind(p!)) == (@TOK_STR!)) {
+        let s: Span = parse_intern_str(p!, m!);
+        s;
+    }
+    let bytes_end: u32 = #conv<u32> (#len m!.pool!);
+    let total_bytes: u32 = bytes_end - bytes_start!;
+    let payload_sp: Span = Span { off: bytes_start, size: total_bytes };
+
+    let _d: u32 = mod_add_data(m!, #t flags!, #t mem_idx!, #t off_start!, #t off_cnt!, #t payload_sp!);
+    _d;
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+fn parse_elem_def(mut p: ParseCtx, mut m: WasmModule) {
+    bump(p!);
+    if (is_dollar_ident(p!)) { bump(p!); }
+
+    mut flags: u32 = 0;
+    mut tbl_idx: u32 = 0;
+    mut off_start: u32 = 0;
+    mut off_cnt: u32 = 0;
+
+    if (is_lparen(p!)) {
+        let sp: Span = parse_const_expr(p!, m!);
+        off_start! = @(sp!.off!);
+        off_cnt! = @(sp!.size!);
+        sp;
+    } else {
+        flags! = 1;
+    }
+
+    let kw_fr: u32 = @KW_FUNCREF!;
+    if (is_kw(p!, #t kw_fr!)) {
+        bump(p!);
+    }
+
+    let items_off: u32 = #conv<u32> (#len m!.aux_u32!);
+    mut items_cnt: u32 = 0;
+    while ((!is_rparen(p!)) && ((@(p!.pos!)) < (@(p!.count!)))) {
+        let fidx: u32 = resolve_index(p!, p!.func_names!);
+        let _a: u32 = mod_push_aux(m!, #t fidx!);
+        _a;
+        items_cnt! += 1;
+    }
+
+    let _el: u32 = mod_add_elem(m!, #t flags!, #t tbl_idx!, #t off_start!, #t off_cnt!, 0, #t items_off!, #t items_cnt!);
+    _el;
+    if (is_rparen(p!)) { bump(p!); }
+}
+
+export fn parse_wat(#t src: #tag<vec> [u8], #t ts: TokenStream) WasmModule {
+    let n_toks: u32 = ts_len(ts!);
+    mut m_types: [u64: u32] = [:];
+    mut m_funcs: [u64: u32] = [:];
+    mut m_tables: [u64: u32] = [:];
+    mut m_mems: [u64: u32] = [:];
+    mut m_globals: [u64: u32] = [:];
+    mut m_dedup: [u64: u32] = [:];
+    mut p: ParseCtx = ParseCtx {
+        ts: ts,
+        src: src,
+        pos: 0,
+        count: n_toks,
+        type_names: m_types,
+        func_names: m_funcs,
+        table_names: m_tables,
+        mem_names: m_mems,
+        global_names: m_globals,
+        sig_dedup: m_dedup,
+        num_imp_funcs: 0,
+        num_imp_tables: 0,
+        num_imp_mems: 0,
+        num_imp_globals: 0,
+    };
+
+    mut m: WasmModule = module_new();
+
+    let kw_mod: u32 = @KW_MODULE!;
+    if (is_lparen(p!) && next_is_kw(p!, #t kw_mod!)) {
+        bump(p!);
+        bump(p!);
+        if (is_dollar_ident(p!)) {
+            bump(p!);
+        }
+    }
+
+    mut running: bool = true;
+    while (running! && ((@(p!.pos!)) < (@(p!.count!)))) {
+        let k: u8 = cur_kind(p!);
+        if (k! == (@TOK_EOF!)) {
+            k;
+            running! = false;
+        } else if (k! == (@TOK_RPAREN!)) {
+            k;
+            bump(p!);
+            running! = false;
+        } else if (k == (@TOK_LPAREN!)) {
+            bump(p!);
+            let kw_f: u32 = @KW_FUNC!;
+            let kw_t: u32 = @KW_TYPE!;
+            let kw_i: u32 = @KW_IMPORT!;
+            let kw_m: u32 = @KW_MEMORY!;
+            let kw_tb: u32 = @KW_TABLE!;
+            let kw_g: u32 = @KW_GLOBAL!;
+            let kw_e: u32 = @KW_EXPORT!;
+            let kw_s: u32 = @KW_START!;
+            let kw_d: u32 = @KW_DATA!;
+            let kw_el: u32 = @KW_ELEM!;
+            if (is_kw(p!, #t kw_f!)) {
+                kw_t; kw_i; kw_m; kw_tb; kw_g; kw_e; kw_s; kw_d; kw_el;
+                parse_func(p!, m!);
+            } else if (is_kw(p!, #t kw_t!)) {
+                kw_i; kw_m; kw_tb; kw_g; kw_e; kw_s; kw_d; kw_el;
+                parse_type_def(p!, m!);
+            } else if (is_kw(p!, #t kw_i!)) {
+                kw_m; kw_tb; kw_g; kw_e; kw_s; kw_d; kw_el;
+                parse_import_def(p!, m!);
+            } else if (is_kw(p!, #t kw_m!)) {
+                kw_tb; kw_g; kw_e; kw_s; kw_d; kw_el;
+                parse_memory_def(p!, m!);
+            } else if (is_kw(p!, #t kw_tb!)) {
+                kw_g; kw_e; kw_s; kw_d; kw_el;
+                parse_table_def(p!, m!);
+            } else if (is_kw(p!, #t kw_g!)) {
+                kw_e; kw_s; kw_d; kw_el;
+                parse_global_def(p!, m!);
+            } else if (is_kw(p!, #t kw_e!)) {
+                kw_s; kw_d; kw_el;
+                parse_export_def(p!, m!);
+            } else if (is_kw(p!, #t kw_s!)) {
+                kw_d; kw_el;
+                parse_start_def(p!, m!);
+            } else if (is_kw(p!, #t kw_d!)) {
+                kw_el;
+                parse_data_def(p!, m!);
+            } else if (is_kw(p!, #t kw_el!)) {
+                parse_elem_def(p!, m!);
+            } else {
+                mut d: u32 = 1;
+                while ((d! > 0) && ((@(p!.pos!)) < (@(p!.count!)))) {
+                    if (is_lparen(p!)) { d! += 1; }
+                    else if (is_rparen(p!)) { d! -= 1; }
+                    bump(p!);
+                }
+                d;
+            }
+        } else {
+            bump(p!);
+        }
+    }
+    running;
+
+    p;
+    return m;
+}
+
+export fn compile_wat(#t src: #tag<vec> [u8]) #tag<vec> [u8] {
+    let ts: TokenStream = lex(src!);
+    let m: WasmModule = parse_wat(#t src!, #t ts!);
+    let wasm_bytes: #tag<vec> [u8] = emit_wasm_module(m!);
+    m;
+    return wasm_bytes;
+}

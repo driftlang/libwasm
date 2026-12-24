@@ -1,0 +1,638 @@
+import {
+    SEC_CUSTOM, SEC_TYPE, SEC_IMPORT, SEC_FUNCTION, SEC_TABLE, SEC_MEMORY,
+    SEC_GLOBAL, SEC_EXPORT, SEC_START, SEC_ELEMENT, SEC_CODE, SEC_DATA,
+    SEC_DATA_COUNT,
+    TYPE_FUNC, KIND_FUNC, KIND_TABLE, KIND_MEM, KIND_GLOBAL,
+    LIMITS_NO_MAX, LIMITS_HAS_MAX,
+    IMM_NONE, IMM_BLOCK, IMM_LABEL, IMM_BR_TABLE, IMM_FUNC_IDX,
+    IMM_CALL_INDIRECT, IMM_LOCAL_IDX, IMM_GLOBAL_IDX, IMM_MEMARG,
+    IMM_MEM_IDX, IMM_I32, IMM_I64, IMM_F32, IMM_F64, IMM_MEM_COPY,
+    IMM_TABLE_IDX, IMM_TABLE_PAIR, IMM_ELEM_TABLE, IMM_DATA_MEM,
+    IMM_IDX, IMM_V128, IMM_LANE, IMM_SHUFFLE
+} from "../data/opcodes.drift";
+import {
+    WasmModule, Span, Inst, CustomDef, FuncType, ImportDef,
+    LocalGroup, FuncDef, TableDef, MemoryDef, GlobalDef,
+    ExportDef, ElemDef, DataDef
+} from "../ir/module.drift";
+import {
+    ByteEmitter, emitter_new, emit_u8, emit_u32_le, emit_u64_le,
+    emit_uleb128_u32, emit_sleb128_i32, emit_sleb128_i64,
+    emit_bytes, emit_wasm_header, emit_section, emitter_finish
+} from "./emit";
+
+
+fn emit_span(mut e: ByteEmitter, pool: #tag<vec> [u8], #t s: Span) {
+    let off: u32 = @(s!.off!);
+    let size: u32 = @(s!.size!);
+    s;
+    let size_c: u32 = @size!;
+    emit_uleb128_u32(e!, #t size_c!);
+    mut i: u32 = 0;
+    while (i! < size!) {
+        let idx: u32 = off! + i!;
+        let b: u8 = @pool![idx];
+        emit_u8(e!, #t b!);
+        i! += 1;
+    }
+    i;
+    off;
+    size;
+}
+
+fn emit_raw_span(mut e: ByteEmitter, pool: #tag<vec> [u8], #t s: Span) {
+    let off: u32 = @(s!.off!);
+    let size: u32 = @(s!.size!);
+    s;
+    mut i: u32 = 0;
+    while (i! < size!) {
+        let idx: u32 = off! + i!;
+        let b: u8 = @pool![idx];
+        emit_u8(e!, #t b!);
+        i! += 1;
+    }
+    i;
+    off;
+    size;
+}
+
+
+fn emit_limits(mut e: ByteEmitter, #t has_max: bool, #t min: u32, #t max: u32) {
+    if (has_max) {
+        let lhm: u8 = @LIMITS_HAS_MAX!;
+        emit_u8(e!, #t lhm!);
+        emit_uleb128_u32(e!, #t min!);
+        emit_uleb128_u32(e!, #t max!);
+    } else {
+        let lnm: u8 = @LIMITS_NO_MAX!;
+        max;
+        emit_u8(e!, #t lnm!);
+        emit_uleb128_u32(e!, #t min!);
+    }
+}
+
+export fn begin_len_patch(mut e: ByteEmitter) u32 {
+    let patch_off: u32 = @(e!.pos!);
+    emit_u8(e!, 0x80);
+    emit_u8(e!, 0x80);
+    emit_u8(e!, 0x80);
+    emit_u8(e!, 0x80);
+    emit_u8(e!, 0x00);
+    return patch_off;
+}
+
+export fn end_len_patch(mut e: ByteEmitter, #t patch_off: u32) {
+    let cur_pos: u32 = @(e!.pos!);
+    let body_len: u32 = cur_pos! - (patch_off! + 5);
+    let b0: u8 = #conv<u8> ((body_len! & 0x7f) | 0x80);
+    let b1: u8 = #conv<u8> (((body_len! >> 7) & 0x7f) | 0x80);
+    let b2: u8 = #conv<u8> (((body_len! >> 14) & 0x7f) | 0x80);
+    let b3: u8 = #conv<u8> (((body_len! >> 21) & 0x7f) | 0x80);
+    let b4: u8 = #conv<u8> ((body_len >> 28) & 0x0f);
+    e!.buf![patch_off!] = b0;
+    e!.buf![patch_off! + 1] = b1;
+    e!.buf![patch_off! + 2] = b2;
+    e!.buf![patch_off! + 3] = b3;
+    e!.buf![patch_off + 4] = b4;
+    cur_pos;
+}
+
+
+fn emit_inst(mut e: ByteEmitter, aux: #tag<vec> [u32], #t inst: Inst) {
+    let op: u32 = @(inst!.op!);
+    let imm0: u64 = @(inst!.imm0!);
+    let imm1: u64 = @(inst!.imm1!);
+    inst;
+
+    let imm_kind: u8 = #conv<u8> ((op! >> 24) & 0xff);
+    let prefix: u8 = #conv<u8> ((op! >> 16) & 0xff);
+    let subop: u32 = op & 0xffff;
+
+    if (prefix! != 0) {
+        emit_u8(e!, #t prefix!);
+        emit_uleb128_u32(e!, #t subop!);
+    } else {
+        prefix;
+        let b_op: u8 = #conv<u8> (subop & 0xff);
+        emit_u8(e!, #t b_op!);
+    }
+
+    if (imm_kind! == IMM_NONE!) {
+        imm0;
+        imm1;
+    } else if ((imm_kind! == IMM_BLOCK!) || (imm_kind! == IMM_LANE!)) {
+        imm1;
+        let b0: u8 = #conv<u8> (imm0 & 0xff);
+        emit_u8(e!, #t b0!);
+    } else if (imm_kind! == IMM_MEM_IDX!) {
+        imm0;
+        imm1;
+        emit_u8(e!, 0);
+    } else if (imm_kind! == IMM_MEM_COPY!) {
+        imm0;
+        imm1;
+        emit_u8(e!, 0);
+        emit_u8(e!, 0);
+    } else if ((imm_kind! == IMM_LABEL!) || (imm_kind! == IMM_FUNC_IDX!) || (imm_kind! == IMM_LOCAL_IDX!)
+            || (imm_kind! == IMM_GLOBAL_IDX!) || (imm_kind! == IMM_TABLE_IDX!) || (imm_kind! == IMM_IDX!)) {
+        imm1;
+        let v0: u32 = #conv<u32> imm0;
+        emit_uleb128_u32(e!, #t v0!);
+    } else if ((imm_kind! == IMM_CALL_INDIRECT!) || (imm_kind! == IMM_MEMARG!)
+            || (imm_kind! == IMM_TABLE_PAIR!) || (imm_kind! == IMM_ELEM_TABLE!)) {
+        let v0: u32 = #conv<u32> imm0;
+        let v1: u32 = #conv<u32> imm1;
+        emit_uleb128_u32(e!, #t v0!);
+        emit_uleb128_u32(e!, #t v1!);
+    } else if (imm_kind! == IMM_DATA_MEM!) {
+        imm1;
+        let v0: u32 = #conv<u32> imm0;
+        emit_uleb128_u32(e!, #t v0!);
+        emit_u8(e!, 0);
+    } else if (imm_kind! == IMM_I32!) {
+        imm1;
+        let v0: i32 = #conv<i32> (#conv<u32> imm0);
+        emit_sleb128_i32(e!, #t v0!);
+    } else if (imm_kind! == IMM_I64!) {
+        imm1;
+        let v0: i64 = #conv<i64> imm0;
+        emit_sleb128_i64(e!, #t v0!);
+    } else if (imm_kind! == IMM_F32!) {
+        imm1;
+        let v0: u32 = #conv<u32> imm0;
+        emit_u32_le(e!, #t v0!);
+    } else if (imm_kind! == IMM_F64!) {
+        imm1;
+        emit_u64_le(e!, #t imm0!);
+    } else if ((imm_kind! == IMM_V128!) || (imm_kind! == IMM_SHUFFLE!)) {
+        emit_u64_le(e!, #t imm0!);
+        emit_u64_le(e!, #t imm1!);
+    } else if (imm_kind! == IMM_BR_TABLE!) {
+        let off: u32 = #conv<u32> imm0;
+        let total: u32 = #conv<u32> imm1;
+        let count: u32 = total! - 1;
+        emit_uleb128_u32(e!, #t count!);
+        mut i: u32 = 0;
+        while (i! < total!) {
+            let idx: u32 = off! + i!;
+            let lbl: u32 = @aux![idx];
+            emit_uleb128_u32(e!, #t lbl!);
+            i! += 1;
+        }
+        i;
+        off;
+        total;
+    } else {
+        imm0;
+        imm1;
+    }
+    imm_kind;
+}
+
+fn emit_const_expr(mut e: ByteEmitter, m: WasmModule, #t off: u32, #t count: u32) {
+    mut i: u32 = 0;
+    while (i! < count!) {
+        let idx: u32 = off! + i!;
+        let inst: Inst = @m!.insts![idx];
+        emit_inst(e!, m!.aux_u32!, #t inst!);
+        i! += 1;
+    }
+    i;
+    off;
+    count;
+    emit_u8(e!, 0x0b);
+}
+
+fn emit_customs_after(mut out: ByteEmitter, m: WasmModule, #t after_sec: u8) {
+    let n: u32 = #conv<u32> (#len m!.customs!);
+    mut i: u32 = 0;
+    while (i! < n!) {
+        let c_after: u8 = @(m!.customs![i!].after_sec!);
+        if (c_after == after_sec!) {
+            let c_name: Span = @(m!.customs![i!].name!);
+            let c_bytes: Span = @(m!.customs![i!].bytes!);
+            let sec_id: u8 = @SEC_CUSTOM!;
+            emit_u8(out!, #t sec_id!);
+            let p_off: u32 = begin_len_patch(out!);
+            emit_span(out!, m!.pool!, #t c_name!);
+            emit_raw_span(out!, m!.pool!, #t c_bytes!);
+            end_len_patch(out!, #t p_off!);
+        }
+        i! += 1;
+    }
+    i; n;
+    after_sec;
+}
+
+export fn emit_wasm_module(m: WasmModule) #tag<vec> [u8] {
+    let est_insts: u32 = #conv<u32> (#len m!.insts!);
+    let est_pool: u32 = #conv<u32> (#len m!.pool!);
+    let init_cap: u32 = 256 + (est_insts! * 4) + est_pool!;
+    est_insts;
+    est_pool;
+    mut out: ByteEmitter = emitter_new(#t init_cap!);
+    emit_wasm_header(out!);
+    emit_customs_after(out!, m!, 0);
+
+    // 1. Type Section
+    let num_types: u32 = #conv<u32> (#len m!.types!);
+    if (num_types! > 0) {
+        let sec_id: u8 = @SEC_TYPE!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_types_c: u32 = @num_types!;
+        emit_uleb128_u32(out!, #t num_types_c!);
+        mut i: u32 = 0;
+        while (i! < num_types!) {
+            let p_off: u32 = @(m!.types![i!].param_off!);
+            let p_count: u32 = @(m!.types![i!].param_count!);
+            let r_off: u32 = @(m!.types![i!].result_off!);
+            let r_count: u32 = @(m!.types![i!].result_count!);
+
+            let tf: u8 = @TYPE_FUNC!;
+            emit_u8(out!, #t tf!);
+            let p_count_c: u32 = @p_count!;
+            emit_uleb128_u32(out!, #t p_count_c!);
+            mut p: u32 = 0;
+            while (p! < p_count!) {
+                let p_idx: u32 = p_off! + p!;
+                let pv: u8 = @m!.type_vals![p_idx];
+                emit_u8(out!, #t pv!);
+                p! += 1;
+            }
+            p;
+            p_off;
+            p_count;
+
+            let r_count_c: u32 = @r_count!;
+            emit_uleb128_u32(out!, #t r_count_c!);
+            mut r: u32 = 0;
+            while (r! < r_count!) {
+                let r_idx: u32 = r_off! + r!;
+                let rv: u8 = @m!.type_vals![r_idx];
+                emit_u8(out!, #t rv!);
+                r! += 1;
+            }
+            r;
+            r_off;
+            r_count;
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_types;
+    let after_type: u8 = @SEC_TYPE!;
+    emit_customs_after(out!, m!, #t after_type!);
+
+    // 2. Import Section
+    let num_imports: u32 = #conv<u32> (#len m!.imports!);
+    if (num_imports! > 0) {
+        let sec_id: u8 = @SEC_IMPORT!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_imports_c: u32 = @num_imports!;
+        emit_uleb128_u32(out!, #t num_imports_c!);
+        mut i: u32 = 0;
+        while (i! < num_imports!) {
+            let mod_name: Span = @(m!.imports![i!].mod_name!);
+            let field_name: Span = @(m!.imports![i!].field_name!);
+            let kind: u8 = @(m!.imports![i!].kind!);
+            let idx: u32 = @(m!.imports![i!].idx!);
+
+            emit_span(out!, m!.pool!, #t mod_name!);
+            emit_span(out!, m!.pool!, #t field_name!);
+            let kind_c: u8 = @kind!;
+            emit_u8(out!, #t kind_c!);
+
+            if (kind! == KIND_FUNC!) {
+                emit_uleb128_u32(out!, #t idx!);
+            } else if (kind! == KIND_TABLE!) {
+                let elem_type: u8 = @(m!.tables![idx!].elem_type!);
+                let has_max: bool = @(m!.tables![idx!].has_max!);
+                let min: u32 = @(m!.tables![idx!].min!);
+                let max: u32 = @(m!.tables![idx!].max!);
+                idx;
+                emit_u8(out!, #t elem_type!);
+                emit_limits(out!, #t has_max!, #t min!, #t max!);
+            } else if (kind! == KIND_MEM!) {
+                let has_max: bool = @(m!.memories![idx!].has_max!);
+                let min: u32 = @(m!.memories![idx!].min!);
+                let max: u32 = @(m!.memories![idx!].max!);
+                idx;
+                emit_limits(out!, #t has_max!, #t min!, #t max!);
+            } else if (kind! == KIND_GLOBAL!) {
+                let val_type: u8 = @(m!.globals![idx!].val_type!);
+                let mutable: bool = @(m!.globals![idx!].mutable!);
+                idx;
+                emit_u8(out!, #t val_type!);
+                if (mutable) { emit_u8(out!, 1); } else { emit_u8(out!, 0); }
+            } else {
+                idx;
+            }
+            kind;
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_imports;
+    let after_imp: u8 = @SEC_IMPORT!;
+    emit_customs_after(out!, m!, #t after_imp!);
+
+    // 3. Function Section
+    let num_funcs: u32 = #conv<u32> (#len m!.func_types!);
+    if (num_funcs! > 0) {
+        let sec_id: u8 = @SEC_FUNCTION!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_funcs_c: u32 = @num_funcs!;
+        emit_uleb128_u32(out!, #t num_funcs_c!);
+        mut i: u32 = 0;
+        while (i! < num_funcs!) {
+            let ti: u32 = @m!.func_types![i!];
+            emit_uleb128_u32(out!, #t ti!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_funcs;
+    let after_fn: u8 = @SEC_FUNCTION!;
+    emit_customs_after(out!, m!, #t after_fn!);
+
+    // 4. Table Section
+    let num_tables: u32 = #conv<u32> (#len m!.tables!);
+    if (num_tables! > 0) {
+        let sec_id: u8 = @SEC_TABLE!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_tables_c: u32 = @num_tables!;
+        emit_uleb128_u32(out!, #t num_tables_c!);
+        mut i: u32 = 0;
+        while (i! < num_tables!) {
+            let elem_type: u8 = @(m!.tables![i!].elem_type!);
+            let has_max: bool = @(m!.tables![i!].has_max!);
+            let min: u32 = @(m!.tables![i!].min!);
+            let max: u32 = @(m!.tables![i!].max!);
+            emit_u8(out!, #t elem_type!);
+            emit_limits(out!, #t has_max!, #t min!, #t max!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_tables;
+    let after_tbl: u8 = @SEC_TABLE!;
+    emit_customs_after(out!, m!, #t after_tbl!);
+
+    // 5. Memory Section
+    let num_mems: u32 = #conv<u32> (#len m!.memories!);
+    if (num_mems! > 0) {
+        let sec_id: u8 = @SEC_MEMORY!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_mems_c: u32 = @num_mems!;
+        emit_uleb128_u32(out!, #t num_mems_c!);
+        mut i: u32 = 0;
+        while (i! < num_mems!) {
+            let has_max: bool = @(m!.memories![i!].has_max!);
+            let min: u32 = @(m!.memories![i!].min!);
+            let max: u32 = @(m!.memories![i!].max!);
+            emit_limits(out!, #t has_max!, #t min!, #t max!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_mems;
+    let after_mem: u8 = @SEC_MEMORY!;
+    emit_customs_after(out!, m!, #t after_mem!);
+
+    // 6. Global Section
+    let num_globals: u32 = #conv<u32> (#len m!.globals!);
+    if (num_globals! > 0) {
+        let sec_id: u8 = @SEC_GLOBAL!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_globals_c: u32 = @num_globals!;
+        emit_uleb128_u32(out!, #t num_globals_c!);
+        mut i: u32 = 0;
+        while (i! < num_globals!) {
+            let val_type: u8 = @(m!.globals![i!].val_type!);
+            let mutable: bool = @(m!.globals![i!].mutable!);
+            let init_off: u32 = @(m!.globals![i!].init_off!);
+            let init_count: u32 = @(m!.globals![i!].init_count!);
+            emit_u8(out!, #t val_type!);
+            if (mutable) { emit_u8(out!, 1); } else { emit_u8(out!, 0); }
+            emit_const_expr(out!, m!, #t init_off!, #t init_count!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_globals;
+    let after_glb: u8 = @SEC_GLOBAL!;
+    emit_customs_after(out!, m!, #t after_glb!);
+    // 7. Export Section
+    let num_exports: u32 = #conv<u32> (#len m!.exports!);
+    if (num_exports! > 0) {
+        let sec_id: u8 = @SEC_EXPORT!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_exports_c: u32 = @num_exports!;
+        emit_uleb128_u32(out!, #t num_exports_c!);
+        mut i: u32 = 0;
+        while (i! < num_exports!) {
+            let name: Span = @(m!.exports![i!].name!);
+            let kind: u8 = @(m!.exports![i!].kind!);
+            let idx: u32 = @(m!.exports![i!].idx!);
+            emit_span(out!, m!.pool!, #t name!);
+            emit_u8(out!, #t kind!);
+            emit_uleb128_u32(out!, #t idx!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_exports;
+    let after_exp: u8 = @SEC_EXPORT!;
+    emit_customs_after(out!, m!, #t after_exp!);
+
+    // 8. Start Section
+    if (m!.has_start!) {
+        let sec_id: u8 = @SEC_START!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let sf: u32 = @(m!.start_func!);
+        emit_uleb128_u32(out!, #t sf!);
+        end_len_patch(out!, #t sec_patch!);
+    }
+    let after_st: u8 = @SEC_START!;
+    emit_customs_after(out!, m!, #t after_st!);
+
+    // 9. Element Section
+    let num_elems: u32 = #conv<u32> (#len m!.elems!);
+    if (num_elems! > 0) {
+        let sec_id: u8 = @SEC_ELEMENT!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_elems_c: u32 = @num_elems!;
+        emit_uleb128_u32(out!, #t num_elems_c!);
+        mut i: u32 = 0;
+        while (i! < num_elems!) {
+            let flags: u32 = @(m!.elems![i!].flags!);
+            let table_idx: u32 = @(m!.elems![i!].table_idx!);
+            let offset_off: u32 = @(m!.elems![i!].offset_off!);
+            let offset_count: u32 = @(m!.elems![i!].offset_count!);
+            let elem_kind: u8 = @(m!.elems![i!].elem_kind!);
+            let items_off: u32 = @(m!.elems![i!].items_off!);
+            let items_count: u32 = @(m!.elems![i!].items_count!);
+
+            let flags_c: u32 = @flags!;
+            emit_uleb128_u32(out!, #t flags_c!);
+            if ((flags! & 3) == 2) {
+                emit_uleb128_u32(out!, #t table_idx!);
+            } else {
+                table_idx;
+            }
+            if ((flags! & 1) == 0) {
+                emit_const_expr(out!, m!, #t offset_off!, #t offset_count!);
+            } else {
+                offset_off;
+                offset_count;
+            }
+            if ((flags! & 3) != 0) {
+                emit_u8(out!, #t elem_kind!);
+            } else {
+                elem_kind;
+            }
+            flags;
+
+            let items_count_c: u32 = @items_count!;
+            emit_uleb128_u32(out!, #t items_count_c!);
+            mut k: u32 = 0;
+            while (k! < items_count!) {
+                let item_idx: u32 = items_off! + k!;
+                let fn_i: u32 = @m!.aux_u32![item_idx];
+                emit_uleb128_u32(out!, #t fn_i!);
+                k! += 1;
+            }
+            k;
+            items_off;
+            items_count;
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_elems;
+    let after_el: u8 = @SEC_ELEMENT!;
+    emit_customs_after(out!, m!, #t after_el!);
+
+    // 12. DataCount Section (must precede Code when bulk memory is used)
+    let num_data: u32 = #conv<u32> (#len m!.data!);
+    if (m!.has_data_count! && (num_data! > 0)) {
+        let sec_id: u8 = @SEC_DATA_COUNT!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_data_dc: u32 = @num_data!;
+        emit_uleb128_u32(out!, #t num_data_dc!);
+        end_len_patch(out!, #t sec_patch!);
+    }
+
+    // 10. Code Section (direct in-place body length backpatching)
+    let num_bodies: u32 = #conv<u32> (#len m!.funcs!);
+    if (num_bodies! > 0) {
+        let sec_id: u8 = @SEC_CODE!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_bodies_c: u32 = @num_bodies!;
+        emit_uleb128_u32(out!, #t num_bodies_c!);
+        mut i: u32 = 0;
+        while (i! < num_bodies!) {
+            let local_off: u32 = @(m!.funcs![i!].local_off!);
+            let local_count: u32 = @(m!.funcs![i!].local_count!);
+            let inst_off: u32 = @(m!.funcs![i!].inst_off!);
+            let inst_count: u32 = @(m!.funcs![i!].inst_count!);
+
+            let body_patch: u32 = begin_len_patch(out!);
+            let local_count_c: u32 = @local_count!;
+            emit_uleb128_u32(out!, #t local_count_c!);
+            mut l: u32 = 0;
+            while (l! < local_count!) {
+                let l_idx: u32 = local_off! + l!;
+                let lg_count: u32 = @(m!.locals![l_idx!].count!);
+                let lg_type: u8 = @(m!.locals![l_idx!].val_type!);
+                l_idx;
+                emit_uleb128_u32(out!, #t lg_count!);
+                emit_u8(out!, #t lg_type!);
+                l! += 1;
+            }
+            l;
+            local_off;
+            local_count;
+
+            mut k: u32 = 0;
+            while (k! < inst_count!) {
+                let ins_idx: u32 = inst_off! + k!;
+                let inst: Inst = @m!.insts![ins_idx];
+                emit_inst(out!, m!.aux_u32!, #t inst!);
+                k! += 1;
+            }
+            k;
+            inst_off;
+            inst_count;
+            emit_u8(out!, 0x0b);
+
+            end_len_patch(out!, #t body_patch!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_bodies;
+    let after_cd: u8 = @SEC_CODE!;
+    emit_customs_after(out!, m!, #t after_cd!);
+
+    // 11. Data Section
+    if (num_data! > 0) {
+        let sec_id: u8 = @SEC_DATA!;
+        emit_u8(out!, #t sec_id!);
+        let sec_patch: u32 = begin_len_patch(out!);
+        let num_data_c: u32 = @num_data!;
+        emit_uleb128_u32(out!, #t num_data_c!);
+        mut i: u32 = 0;
+        while (i! < num_data!) {
+            let flags: u32 = @(m!.data![i!].flags!);
+            let mem_idx: u32 = @(m!.data![i!].mem_idx!);
+            let offset_off: u32 = @(m!.data![i!].offset_off!);
+            let offset_count: u32 = @(m!.data![i!].offset_count!);
+            let bytes: Span = @(m!.data![i!].bytes!);
+
+            let flags_c: u32 = @flags!;
+            emit_uleb128_u32(out!, #t flags_c!);
+            if (flags! == 2) {
+                emit_uleb128_u32(out!, #t mem_idx!);
+            } else {
+                mem_idx;
+            }
+            if ((flags! & 1) == 0) {
+                emit_const_expr(out!, m!, #t offset_off!, #t offset_count!);
+            } else {
+                offset_off;
+                offset_count;
+            }
+            flags;
+            emit_span(out!, m!.pool!, #t bytes!);
+            i! += 1;
+        }
+        i;
+        end_len_patch(out!, #t sec_patch!);
+    }
+    num_data;
+    let after_dt: u8 = @SEC_DATA!;
+    emit_customs_after(out!, m!, #t after_dt!);
+
+    return emitter_finish(out);
+}

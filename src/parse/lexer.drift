@@ -1,0 +1,462 @@
+import { pack8, lookup_op } from "../data/opcodes.drift";
+
+export struct TokenStream {
+    mut meta: #tag<vec> [u64], // kind:8 | (size:24 << 8) | (off:32 << 32)
+    mut op:   #tag<vec> [u32], // packed opcode (TOK_OP) or KW_* id (TOK_KW) or 0
+    mut val:  #tag<vec> [u64], // packed word (TOK_IDENT/TOK_OP/TOK_KW) or ival (TOK_INT)
+}
+
+export fn ts_len(ts: TokenStream) u32 {
+    let n: u32 = #conv<u32> (#len ts!.meta!);
+    return n;
+}
+
+export fn ts_kind(ts: TokenStream, #t idx: u32) u8 {
+    let m: u64 = #no_check_bounds ts!.meta![idx!];
+    idx;
+    let k: u8 = #conv<u8> (m & 0xFF);
+    return k;
+}
+
+export fn ts_size(ts: TokenStream, #t idx: u32) u32 {
+    let m: u64 = #no_check_bounds ts!.meta![idx!];
+    idx;
+    let s: u32 = #conv<u32> ((m >> 8) & 0xFFFFFF);
+    return s;
+}
+
+export fn ts_off(ts: TokenStream, #t idx: u32) u32 {
+    let m: u64 = #no_check_bounds ts!.meta![idx!];
+    idx;
+    let o: u32 = #conv<u32> (m >> 32);
+    return o;
+}
+
+export fn ts_op(ts: TokenStream, #t idx: u32) u32 {
+    let v: u32 = #no_check_bounds ts!.op![idx!];
+    idx;
+    return v;
+}
+
+export fn ts_val(ts: TokenStream, #t idx: u32) u64 {
+    let v: u64 = #no_check_bounds ts!.val![idx!];
+    idx;
+    return v;
+}
+
+fn emit_tok(mut ts: TokenStream, #t kind: u8, #t off: u32, #t size: u32, #t op_val: u32, #t word_val: u64) {
+    let m: u64 = (#conv<u64> kind) | ((#conv<u64> size) << 8) | ((#conv<u64> off) << 32);
+    #push ts!.meta! m;
+    #push ts!.op! op_val;
+    #push ts!.val! word_val;
+}
+
+// 256-entry O(1) ASCII byte-class table:
+//   0 = normal char, 1 = delimiter (' ', '\n', '\r', '\t', '(', ')', ';', '"'), 2 = digit ('0'..'9')
+let CHAR_CLASS: #tag<baked> [u8] = [
+    // 0..15: '\t'=9, '\n'=10, '\r'=13 -> 1
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0,
+    // 16..31
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 32..47: ' '=32, '"'=34, '('=40, ')'=41 -> 1
+    1, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0,
+    // 48..63: '0'..'9'=48..57 -> 2, ';'=59 -> 1
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0, 1, 0, 0, 0, 0,
+    // 64..127
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 128..255
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+export let TOK_EOF: u8    = 0;
+export let TOK_LPAREN: u8 = 1;
+export let TOK_RPAREN: u8 = 2;
+export let TOK_IDENT: u8  = 3;
+export let TOK_INT: u8    = 4;
+export let TOK_FLOAT: u8  = 5;
+export let TOK_STR: u8    = 6;
+export let TOK_OP: u8     = 7;
+export let TOK_KW: u8     = 8;
+
+export atc fn splat_u8(b: u8) u64 {
+    let val: u64 = #conv<u64> b!;
+    b;
+    return val * 0x0101010101010101;
+}
+
+let MASK_SP: u64 = splat_u8(0x20); // ' '
+let MASK_NL: u64 = splat_u8(0x0a); // '\n'
+let MASK_CR: u64 = splat_u8(0x0d); // '\r'
+let MASK_TB: u64 = splat_u8(0x09); // '\t'
+let MASK_LP: u64 = splat_u8(0x28); // '('
+let MASK_RP: u64 = splat_u8(0x29); // ')'
+let MASK_SC: u64 = splat_u8(0x3b); // ';'
+let MASK_QT: u64 = splat_u8(0x22); // '"'
+
+let SWAR_LO: u64 = 0x0101010101010101;
+let SWAR_HI: u64 = 0x8080808080808080;
+
+export let KW_NONE: u32    = 0;
+export let KW_MODULE: u32  = 1;
+export let KW_FUNC: u32    = 2;
+export let KW_PARAM: u32   = 3;
+export let KW_RESULT: u32  = 4;
+export let KW_LOCAL: u32   = 5;
+export let KW_GLOBAL: u32  = 6;
+export let KW_MEMORY: u32  = 7;
+export let KW_TABLE: u32   = 8;
+export let KW_IMPORT: u32  = 9;
+export let KW_EXPORT: u32  = 10;
+export let KW_START: u32   = 11;
+export let KW_ELEM: u32    = 12;
+export let KW_DATA: u32    = 13;
+export let KW_TYPE: u32    = 14;
+export let KW_OFFSET: u32  = 15;
+export let KW_FUNCREF: u32 = 16;
+export let KW_MUT: u32     = 17;
+
+let KW_MAP: #tag<baked> [u64: u32] = [
+    pack8("module"):  KW_MODULE!,
+    pack8("func"):    KW_FUNC!,
+    pack8("param"):   KW_PARAM!,
+    pack8("result"):  KW_RESULT!,
+    pack8("local"):   KW_LOCAL!,
+    pack8("global"):  KW_GLOBAL!,
+    pack8("memory"):  KW_MEMORY!,
+    pack8("table"):   KW_TABLE!,
+    pack8("import"):  KW_IMPORT!,
+    pack8("export"):  KW_EXPORT!,
+    pack8("start"):   KW_START!,
+    pack8("elem"):    KW_ELEM!,
+    pack8("data"):    KW_DATA!,
+    pack8("type"):    KW_TYPE!,
+    pack8("offset"):  KW_OFFSET!,
+    pack8("funcref"): KW_FUNCREF!,
+    pack8("mut"):     KW_MUT!,
+];
+
+export fn scan_word_end(buf: #tag<vec> [u8], #t start: u32, #t total: u32) u32 {
+    mut pos: u32 = @start!;
+    start;
+    mut scanning: bool = true;
+    while (scanning! && (pos! + 8 <= total!)) {
+        let w: u64 = #read<u64>(buf!, pos!);
+
+        let x0: u64 = w! ^ MASK_SP!;
+        let z0: u64 = (x0! - SWAR_LO!) & (~x0) & SWAR_HI!;
+
+        let x1: u64 = w! ^ MASK_NL!;
+        let z1: u64 = (x1! - SWAR_LO!) & (~x1) & SWAR_HI!;
+
+        let x2: u64 = w! ^ MASK_CR!;
+        let z2: u64 = (x2! - SWAR_LO!) & (~x2) & SWAR_HI!;
+
+        let x3: u64 = w! ^ MASK_TB!;
+        let z3: u64 = (x3! - SWAR_LO!) & (~x3) & SWAR_HI!;
+
+        let x4: u64 = w! ^ MASK_LP!;
+        let z4: u64 = (x4! - SWAR_LO!) & (~x4) & SWAR_HI!;
+
+        let x5: u64 = w! ^ MASK_RP!;
+        let z5: u64 = (x5! - SWAR_LO!) & (~x5) & SWAR_HI!;
+
+        let x6: u64 = w! ^ MASK_SC!;
+        let z6: u64 = (x6! - SWAR_LO!) & (~x6) & SWAR_HI!;
+
+        let x7: u64 = w! ^ MASK_QT!;
+        let z7: u64 = (x7! - SWAR_LO!) & (~x7) & SWAR_HI!;
+        w;
+
+        let hits: u64 = z0 | z1 | z2 | z3 | z4 | z5 | z6 | z7;
+        let has_delim: bool = (hits! != 0);
+
+        if (has_delim) {
+            let lane: u32 = #conv<u32> ((#ctz hits) >> 3);
+            pos! += lane;
+            scanning! = false;
+        } else {
+            hits;
+            pos! += 8;
+        }
+    }
+    scanning;
+
+    mut tail: bool = true;
+    while (tail! && (pos! < total!)) {
+        let b: u8 = #no_check_bounds buf![pos!];
+        let b_idx: u32 = #conv<u32> b!;
+        b;
+        let cls: u8 = @CHAR_CLASS![b_idx];
+        if (cls == 1) {
+            tail! = false;
+        } else {
+            pos! += 1;
+        }
+    }
+    tail;
+    total;
+    return pos;
+}
+
+fn pack_ident(buf: #tag<vec> [u8], #t off: u32, #t size: u32) u64 {
+    mut start: u32 = @off!;
+    mut count: u32 = @size!;
+    off;
+    size;
+    if ((count! > 0) && ((#no_check_bounds buf![start!]) == 0x24)) {
+        start! += 1;
+        count! -= 1;
+    }
+    if (count! > 8) {
+        count! = 8;
+    }
+    mut acc: u64 = 0;
+    mut i: u32 = 0;
+    while (i! < count!) {
+        let idx: u32 = start! + i!;
+        let ch: u8 = #no_check_bounds buf![idx!];
+        let sh: u64 = #conv<u64> (i! * 8);
+        acc! = acc! | ((#conv<u64> ch) << sh);
+        i! += 1;
+        idx;
+    }
+    i;
+    start;
+    count;
+    return acc;
+}
+
+fn pack_wat_fast(buf: #tag<vec> [u8], #t off: u32, #t size: u32, #t total: u32) u64 {
+    if (size! <= 8) {
+        if ((size! < 8) && (off! + 8 <= total!)) {
+            let w: u64 = #read<u64>(buf!, off!);
+            let sh: u64 = #conv<u64> ((8 - size!) * 8);
+            off;
+            size;
+            total;
+            let shifted: u64 = w << (@sh!);
+            let masked: u64 = shifted >> sh;
+            return masked;
+        }
+        if ((size! == 8) && (off! + 8 <= total!)) {
+            let w: u64 = #read<u64>(buf!, off!);
+            off;
+            size;
+            total;
+            return w;
+        }
+        mut acc: u64 = 0;
+        mut i: u32 = 0;
+        while (i! < size!) {
+            let ch: u64 = #conv<u64> (#no_check_bounds buf![off! + i!]);
+            acc! = acc! | (ch << (#conv<u64> (i! * 8)));
+            i! += 1;
+        }
+        i;
+        off;
+        size;
+        total;
+        return acc;
+    }
+
+    // size > 8: (first 4 bytes) | (last 3 bytes << 32) | (size << 56)
+    let head4: u64 = (#conv<u64> (#read<u32>(buf!, off!))) & 0xFFFFFFFF;
+    let tail: u32 = off! + size! - 3;
+    let b4: u64 = #conv<u64> (#no_check_bounds buf![tail!]);
+    let b5: u64 = #conv<u64> (#no_check_bounds buf![tail! + 1]);
+    let b6: u64 = #conv<u64> (#no_check_bounds buf![tail! + 2]);
+    let packed: u64 = head4 | (b4 << 32) | (b5 << 40) | (b6 << 48) | ((#conv<u64> size!) << 56);
+    tail;
+    off;
+    size;
+    total;
+    return packed;
+}
+
+fn parse_u64(buf: #tag<vec> [u8], #t off: u32, #t size: u32) u64 {
+    mut idx: u32 = @off!;
+    let end: u32 = off! + size!;
+    off;
+    size;
+    mut neg: bool = false;
+
+    if (idx! < end!) {
+        let first: u8 = #no_check_bounds buf![idx!];
+        if (first! == 45) {
+            neg! = true;
+            idx! += 1;
+        } else if (first! == 43) {
+            idx! += 1;
+        }
+        first;
+    }
+
+    mut val: u64 = 0;
+    while (idx! < end!) {
+        let b: u8 = #no_check_bounds buf![idx!];
+        if (b! != 95) {
+            let d: u64 = #conv<u64> (b! - 48);
+            val! = (val! * 10) + d;
+        }
+        b;
+        idx! += 1;
+    }
+    idx;
+    end;
+
+    if (neg) {
+        let zero: u64 = 0;
+        let res: u64 = zero - val;
+        return res;
+    }
+   
+    return val;
+}
+
+export fn lex(src: #tag<vec> [u8]) TokenStream {
+    mut meta_v: #tag<vec: 4096> [u64] = [];
+    mut op_v:   #tag<vec: 4096> [u32] = [];
+    mut val_v:  #tag<vec: 4096> [u64] = [];
+    mut ts: TokenStream = TokenStream { meta: meta_v, op: op_v, val: val_v };
+
+    let total: u32 = #conv<u32> (#len src!);
+    mut pos: u32 = 0;
+
+    while (pos! < total!) {
+        let first: u8 = #no_check_bounds src![pos!];
+
+        if (first! == 0x20) {
+            first;
+            mut sp_loop: bool = true;
+            while (sp_loop! && (pos! + 8 <= total!)) {
+                let w: u64 = #read<u64>(src!, pos!);
+                let diff: u64 = w ^ MASK_SP!;
+                if (diff! == 0) {
+                    diff;
+                    pos! += 8;
+                } else {
+                    let lane: u32 = #conv<u32> ((#ctz diff) >> 3);
+                    pos! += lane;
+                    sp_loop! = false;
+                }
+            }
+            sp_loop;
+            while ((pos! < total!) && ((#no_check_bounds src![pos!]) == 0x20)) {
+                pos! += 1;
+            }
+        } else if ((first! == 0x0a) || (first! == 0x0d) || (first! == 0x09)) {
+            first;
+            pos! += 1;
+        } else if (first! == 0x28) {
+            first;
+            let lp: u8 = @TOK_LPAREN!;
+            let tok_off: u32 = @pos!;
+            emit_tok(ts!, #t lp!, #t tok_off!, 1, 0, 0);
+            pos! += 1;
+        } else if (first! == 0x29) {
+            first;
+            let rp: u8 = @TOK_RPAREN!;
+            let tok_off: u32 = @pos!;
+            emit_tok(ts!, #t rp!, #t tok_off!, 1, 0, 0);
+            pos! += 1;
+        } else if (first! == 0x3b) {
+            first;
+            if ((pos! + 1 < total!) && ((#no_check_bounds src![pos! + 1]) == 0x3b)) {
+                pos! += 2;
+                while ((pos! < total!) && ((#no_check_bounds src![pos!]) != 0x0a)) {
+                    pos! += 1;
+                }
+            } else {
+                pos! += 1;
+            }
+        } else if (first! == 0x22) {
+            first;
+            let start: u32 = @pos!;
+            pos! += 1;
+            mut in_str: bool = true;
+            while (in_str! && (pos! < total!)) {
+                let ch: u8 = #no_check_bounds src![pos!];
+                if ((ch! == 0x5c) && (pos! + 1 < total!)) {
+                    ch;
+                    pos! += 2;
+                } else if (ch! == 0x22) {
+                    ch;
+                    pos! += 1;
+                    in_str! = false;
+                } else {
+                    ch;
+                    pos! += 1;
+                }
+            }
+            in_str;
+            let sz: u32 = pos! - start!;
+            let st: u8 = @TOK_STR!;
+            emit_tok(ts!, #t st!, #t start!, #t sz!, 0, 0);
+        } else {
+            let start: u32 = @pos!;
+            let end: u32 = scan_word_end(src!, @pos!, @total!);
+            let sz: u32 = end! - start!;
+            pos! = end;
+
+            let f_idx: u32 = #conv<u32> first!;
+            let f_cls: u8 = @CHAR_CLASS![f_idx];
+            mut is_num: bool = (f_cls == 2);
+            if ((!is_num!) && ((first! == 45) || (first! == 43)) && (sz! > 1)) {
+                let second: u8 = #no_check_bounds src![start! + 1];
+                let s_idx: u32 = #conv<u32> second!;
+                second;
+                let s_cls: u8 = @CHAR_CLASS![s_idx];
+                if (s_cls == 2) {
+                    is_num! = true;
+                }
+            }
+
+            if (is_num) {
+                first;
+                let iv: u64 = parse_u64(src!, @start!, @sz!);
+                let tk: u8 = @TOK_INT!;
+                emit_tok(ts!, #t tk!, #t start!, #t sz!, 0, #t iv!);
+            } else if (first! == 0x24) {
+                first;
+                let ident_w: u64 = pack_ident(src!, @start!, @sz!);
+                let tk: u8 = @TOK_IDENT!;
+                emit_tok(ts!, #t tk!, #t start!, #t sz!, 0, #t ident_w!);
+            } else {
+                first;
+                let norm_key: u64 = pack_wat_fast(src!, @start!, @sz!, @total!);
+                let is_kw: bool = (sz! <= 8) && (#has KW_MAP! norm_key!);
+                if (is_kw) {
+                    let kw_id: u32 = @KW_MAP![norm_key!];
+                    let tk: u8 = @TOK_KW!;
+                    emit_tok(ts!, #t tk!, #t start!, #t sz!, #t kw_id!, #t norm_key!);
+                } else {
+                    let key_copy: u64 = @norm_key!;
+                    let op_entry: u32 = lookup_op(#t key_copy!);
+                    if (op_entry! != 0) {
+                        let tk: u8 = @TOK_OP!;
+                        emit_tok(ts!, #t tk!, #t start!, #t sz!, #t op_entry!, #t norm_key!);
+                    } else {
+                        op_entry;
+                        let tk: u8 = @TOK_IDENT!;
+                        emit_tok(ts!, #t tk!, #t start!, #t sz!, 0, #t norm_key!);
+                    }
+                }
+            }
+        }
+    }
+
+    total;
+    let eof_k: u8 = @TOK_EOF!;
+    emit_tok(ts!, #t eof_k!, #t pos!, 0, 0, 0);
+    return ts;
+}

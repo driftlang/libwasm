@@ -1,0 +1,653 @@
+import {
+    SEC_CUSTOM, SEC_TYPE, SEC_IMPORT, SEC_FUNCTION, SEC_TABLE, SEC_MEMORY,
+    SEC_GLOBAL, SEC_EXPORT, SEC_START, SEC_ELEMENT, SEC_CODE, SEC_DATA,
+    SEC_DATA_COUNT,
+    KIND_FUNC, KIND_TABLE, KIND_MEM, KIND_GLOBAL,
+    LIMITS_HAS_MAX,
+    IMM_NONE, IMM_BLOCK, IMM_LABEL, IMM_BR_TABLE, IMM_FUNC_IDX,
+    IMM_CALL_INDIRECT, IMM_LOCAL_IDX, IMM_GLOBAL_IDX, IMM_MEMARG,
+    IMM_MEM_IDX, IMM_I32, IMM_I64, IMM_F32, IMM_F64, IMM_MEM_COPY,
+    IMM_TABLE_IDX, IMM_TABLE_PAIR, IMM_ELEM_TABLE, IMM_DATA_MEM,
+    IMM_IDX, IMM_V128, IMM_LANE, IMM_SHUFFLE
+} from "../data/opcodes.drift";
+import {
+    WasmModule, Span, Inst, FuncDef, MemoryDef,
+    module_new, intern_slice, mod_push_inst, mod_push_aux,
+    mod_add_custom, mod_add_type, mod_add_import, mod_add_table, mod_add_memory,
+    mod_add_global, mod_add_export, mod_set_start, mod_add_elem,
+    mod_add_data, mod_begin_func, mod_func_add_locals, mod_func_emit
+} from "../ir/module.drift";
+
+// 256-entry 1-byte opcode -> IMM_* lookup table
+let BYTE_IMM: #tag<baked> [u8] = [
+    // 0x00..0x0F
+    0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 0,
+    // 0x10..0x1F
+    4, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x20..0x2F
+    6, 6, 6, 7, 7, 15, 15, 0, 8, 8, 8, 8, 8, 8, 8, 8,
+    // 0x30..0x3F
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9,
+    // 0x40..0x4F
+    9, 10, 11, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50..0xBF
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0xC0..0xCF
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0xD0..0xDF: ref.null=0xD0 (IMM_BLOCK), ref.is_null=0xD1, ref.func=0xD2 (IMM_FUNC_IDX)
+    1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0xE0..0xFF
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+// 32-entry 0xFC sub-opcode -> IMM_* table (0x00..0x11)
+let FC_IMM: #tag<baked> [u8] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    18, 19, 14, 9, 17, 19, 16, 15,
+    15, 15, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+// 256-entry 0xFD SIMD sub-opcode -> IMM_* table
+let FD_IMM: #tag<baked> [u8] = [
+    // 0x00..0x0F: v128.load..v128.store=8, v128.const=20, i8x16.shuffle=22, swizzle/splat=0
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 20, 22, 0, 0,
+    // 0x10..0x1F: splats=0, extract/replace lanes 0x15..0x1F=21
+    0, 0, 0, 0, 0, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21, 21,
+    // 0x20..0x2F: 0x20..0x22=21, rest=0
+    21, 21, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x30..0x4F: 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    // 0x50..0x5F: 0x54..0x5B=8 (memarg + 1 lane byte), 0x5C..0x5D=8 (memarg)
+    0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0, 0,
+    // 0x60..0xFF: 0
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+struct BinReader {
+    buf: #tag<vec> [u8],
+    mut pos: u32,
+    end: u32,
+}
+
+fn rd_u8(mut r: BinReader) u8 {
+    let p: u32 = @(r!.pos!);
+    if (p! >= (@(r!.end!))) {
+        p;
+        return 0;
+    }
+    let b: u8 = #no_check_bounds r!.buf![p!];
+    p;
+    r!.pos! += 1;
+    return b;
+}
+
+fn rd_u32_le(mut r: BinReader) u32 {
+    let b0: u32 = #conv<u32> (rd_u8(r!));
+    let b1: u32 = #conv<u32> (rd_u8(r!));
+    let b2: u32 = #conv<u32> (rd_u8(r!));
+    let b3: u32 = #conv<u32> (rd_u8(r!));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn rd_u64_le(mut r: BinReader) u64 {
+    let lo: u64 = (#conv<u64> (rd_u32_le(r!))) & 0xFFFFFFFF;
+    let hi: u64 = (#conv<u64> (rd_u32_le(r!))) & 0xFFFFFFFF;
+    return lo | (hi << 32);
+}
+
+fn rd_uleb32(mut r: BinReader) u32 {
+    mut res: u32 = 0;
+    mut shift: u32 = 0;
+    mut more: bool = true;
+    while (more! && ((@(r!.pos!)) < (@(r!.end!)))) {
+        let b: u8 = rd_u8(r!);
+        let low: u32 = #conv<u32> (b! & 0x7F);
+        let sh: u32 = @shift!;
+        res! = res! | (low << sh);
+        if ((b & 0x80) == 0) {
+            more! = false;
+        } else {
+            shift! += 7;
+        }
+    }
+    more;
+    shift;
+    return res;
+}
+
+fn rd_sleb32(mut r: BinReader) i32 {
+    mut res: u32 = 0;
+    mut shift: u32 = 0;
+    mut last_b: u8 = 0;
+    mut more: bool = true;
+    while (more! && ((@(r!.pos!)) < (@(r!.end!)))) {
+        let b: u8 = rd_u8(r!);
+        last_b! = @b!;
+        let low: u32 = #conv<u32> (b! & 0x7F);
+        let sh: u32 = @shift!;
+        res! = res! | (low << sh);
+        shift! += 7;
+        if ((b & 0x80) == 0) {
+            more! = false;
+        }
+    }
+    more;
+    if ((shift! < 32) && ((last_b! & 0x40) != 0)) {
+        let sh2: u32 = @shift!;
+        let ones: u32 = 0xFFFFFFFF;
+        res! = res! | (ones << sh2);
+    }
+    last_b;
+    shift;
+    let out: i32 = #conv<i32> res;
+    return out;
+}
+
+fn rd_sleb64(mut r: BinReader) i64 {
+    mut res: u64 = 0;
+    mut shift: u64 = 0;
+    mut last_b: u8 = 0;
+    mut more: bool = true;
+    while (more! && ((@(r!.pos!)) < (@(r!.end!)))) {
+        let b: u8 = rd_u8(r!);
+        last_b! = @b!;
+        let low: u64 = #conv<u64> (b! & 0x7F);
+        let sh: u64 = @shift!;
+        res! = res! | (low << sh);
+        shift! += 7;
+        if ((b & 0x80) == 0) {
+            more! = false;
+        }
+    }
+    more;
+    if ((shift! < 64) && ((last_b! & 0x40) != 0)) {
+        let sh2: u64 = @shift!;
+        let ones: u64 = 0xFFFFFFFFFFFFFFFF;
+        res! = res! | (ones << sh2);
+    }
+    last_b;
+    shift;
+    let out: i64 = #conv<i64> res;
+    return out;
+}
+
+fn rd_span_advance(mut r: BinReader, mut m: WasmModule) Span {
+    let sz: u32 = rd_uleb32(r!);
+    let off: u32 = @(r!.pos!);
+    let sz_c: u32 = @sz!;
+    let sp: Span = intern_slice(m!, r!.buf!, #t off!, #t sz_c!);
+    r!.pos! += sz;
+    return sp;
+}
+
+fn decode_one_inst(mut r: BinReader, mut m: WasmModule, #t fn_idx: u32, #t is_func: bool) u8 {
+    let b0: u8 = rd_u8(r!);
+    mut imm_kind: u8 = 0;
+    mut packed_op: u32 = 0;
+    mut extra_lane: bool = false;
+
+    if ((b0! == 0xFC) || (b0! == 0xFD)) {
+        let sub: u32 = rd_uleb32(r!);
+        if (b0! == 0xFC) {
+            if (sub! < 32) {
+                imm_kind! = @FC_IMM![sub!];
+            }
+        } else {
+            if (sub! < 256) {
+                imm_kind! = @FD_IMM![sub!];
+            }
+            if ((sub! >= 0x54) && (sub! <= 0x5B)) {
+                extra_lane! = true;
+            }
+        }
+        let ik_u32: u32 = #conv<u32> (@imm_kind!);
+        let pfx_u32: u32 = #conv<u32> (@b0!);
+        packed_op! = (ik_u32 << 24) | (pfx_u32 << 16) | sub;
+    } else {
+        let idx: u32 = #conv<u32> (@b0!);
+        imm_kind! = @BYTE_IMM![idx!];
+        idx;
+        let ik_u32: u32 = #conv<u32> (@imm_kind!);
+        let code_u32: u32 = #conv<u32> (@b0!);
+        packed_op! = (ik_u32 << 24) | code_u32;
+    }
+
+    mut imm0: u64 = 0;
+    mut imm1: u64 = 0;
+
+    if ((imm_kind! == (@IMM_NONE!)) || (imm_kind! == (@IMM_MEM_IDX!)) || (imm_kind! == (@IMM_MEM_COPY!))) {
+        if (imm_kind! == (@IMM_MEM_IDX!)) {
+            let _z: u8 = rd_u8(r!);
+            _z;
+        } else if (imm_kind! == (@IMM_MEM_COPY!)) {
+            let _z0: u8 = rd_u8(r!);
+            let _z1: u8 = rd_u8(r!);
+            _z0; _z1;
+        }
+    } else if ((imm_kind! == (@IMM_BLOCK!)) || (imm_kind! == (@IMM_LANE!))) {
+        imm0! = #conv<u64> (rd_u8(r!));
+    } else if ((imm_kind! == (@IMM_LABEL!)) || (imm_kind! == (@IMM_FUNC_IDX!)) || (imm_kind! == (@IMM_LOCAL_IDX!))
+            || (imm_kind! == (@IMM_GLOBAL_IDX!)) || (imm_kind! == (@IMM_TABLE_IDX!)) || (imm_kind! == (@IMM_IDX!))) {
+        imm0! = #conv<u64> (rd_uleb32(r!));
+    } else if ((imm_kind! == (@IMM_CALL_INDIRECT!)) || (imm_kind! == (@IMM_MEMARG!))
+            || (imm_kind! == (@IMM_TABLE_PAIR!)) || (imm_kind! == (@IMM_ELEM_TABLE!))) {
+        imm0! = #conv<u64> (rd_uleb32(r!));
+        imm1! = #conv<u64> (rd_uleb32(r!));
+        if (extra_lane!) {
+            let lane_b: u8 = rd_u8(r!);
+            imm1! = (imm1! & 0xFFFFFFFF) | ((#conv<u64> lane_b) << 32);
+        }
+    } else if (imm_kind! == (@IMM_DATA_MEM!)) {
+        imm0! = #conv<u64> (rd_uleb32(r!));
+        let _z: u8 = rd_u8(r!);
+        _z;
+    } else if (imm_kind! == (@IMM_I32!)) {
+        let sv: i32 = rd_sleb32(r!);
+        let uv: u32 = #conv<u32> sv;
+        imm0! = (#conv<u64> uv) & 0xFFFFFFFF;
+    } else if (imm_kind! == (@IMM_I64!)) {
+        let sv: i64 = rd_sleb64(r!);
+        imm0! = #conv<u64> sv;
+    } else if (imm_kind! == (@IMM_F32!)) {
+        imm0! = (#conv<u64> (rd_u32_le(r!))) & 0xFFFFFFFF;
+    } else if (imm_kind! == (@IMM_F64!)) {
+        imm0! = rd_u64_le(r!);
+    } else if ((imm_kind! == (@IMM_V128!)) || (imm_kind! == (@IMM_SHUFFLE!))) {
+        imm0! = rd_u64_le(r!);
+        imm1! = rd_u64_le(r!);
+    } else if (imm_kind! == (@IMM_BR_TABLE!)) {
+        let cnt: u32 = rd_uleb32(r!);
+        let total: u32 = cnt + 1;
+        let off: u32 = #conv<u32> (#len m!.aux_u32!);
+        mut k: u32 = 0;
+        while (k! < total!) {
+            let lbl: u32 = rd_uleb32(r!);
+            let _a: u32 = mod_push_aux(m!, #t lbl!);
+            _a;
+            k! += 1;
+        }
+        k;
+        imm0! = #conv<u64> off;
+        imm1! = #conv<u64> total;
+    }
+    imm_kind;
+    extra_lane;
+
+    if (is_func!) {
+        mod_func_emit(m!, #t fn_idx!, #t packed_op!, #t imm0!, #t imm1!);
+    } else {
+        fn_idx;
+        let _ins: u32 = mod_push_inst(m!, #t packed_op!, #t imm0!, #t imm1!);
+        _ins;
+    }
+    is_func;
+    return b0;
+}
+
+fn decode_const_expr(mut r: BinReader, mut m: WasmModule) Span {
+    let start_off: u32 = #conv<u32> (#len m!.insts!);
+    mut done: bool = false;
+    while ((!done!) && ((@(r!.pos!)) < (@(r!.end!)))) {
+        let op_b: u8 = decode_one_inst(r!, m!, 0, false);
+        if (op_b == 0x0B) {
+            let _pop = #pop m!.insts!;
+            _pop;
+            done! = true;
+        }
+    }
+    done;
+    let end_off: u32 = #conv<u32> (#len m!.insts!);
+    let cnt: u32 = end_off - start_off!;
+    return Span { off: start_off, size: cnt };
+}
+fn decode_limits(mut r: BinReader) MemoryDef {
+    let flags: u8 = rd_u8(r!);
+    let min_v: u32 = rd_uleb32(r!);
+    if ((flags & (@LIMITS_HAS_MAX!)) != 0) {
+        let max_v: u32 = rd_uleb32(r!);
+        return MemoryDef { has_max: true, min: min_v, max: max_v };
+    }
+    return MemoryDef { has_max: false, min: min_v, max: 0 };
+}
+
+export fn decode_wasm(#t bytes: #tag<vec> [u8]) WasmModule {
+    let total: u32 = #conv<u32> (#len bytes!);
+    mut r: BinReader = BinReader { buf: bytes, pos: 0, end: total };
+    mut m: WasmModule = module_new();
+
+    if ((@(r!.end!)) < 8) {
+        r;
+        return m;
+    }
+
+    let magic: u32 = rd_u32_le(r!);
+    let ver: u32 = rd_u32_le(r!);
+    if ((magic != 0x6D736100) || (ver != 1)) {
+        r;
+        return m;
+    }
+
+    mut func_sig_indices: #tag<vec: 64> [u32] = [];
+    mut last_sec: u8 = 0;
+
+    while ((@(r!.pos!)) < (@(r!.end!))) {
+        let sec_id: u8 = rd_u8(r!);
+        let sec_size: u32 = rd_uleb32(r!);
+        let sec_end: u32 = (@(r!.pos!)) + sec_size;
+
+        if (sec_id! == (@SEC_CUSTOM!)) {
+            let name_sp: Span = rd_span_advance(r!, m!);
+            let rem: u32 = (@sec_end!) - (@(r!.pos!));
+            let cur_off: u32 = @(r!.pos!);
+            let rem_c: u32 = @rem!;
+            let body_sp: Span = intern_slice(m!, r!.buf!, #t cur_off!, #t rem_c!);
+            r!.pos! += rem;
+            let after_c: u8 = @last_sec!;
+            let _c: u32 = mod_add_custom(m!, #t name_sp!, #t body_sp!, #t after_c!);
+            _c;
+        } else if (sec_id! == (@SEC_TYPE!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let form: u8 = rd_u8(r!);
+                form;
+                let p_cnt: u32 = rd_uleb32(r!);
+                mut params: #tag<vec: 16> [u8] = [];
+                mut p: u32 = 0;
+                while (p! < p_cnt!) {
+                    let vt: u8 = rd_u8(r!);
+                    #push params! vt;
+                    p! += 1;
+                }
+                p;
+                p_cnt;
+
+                let r_cnt: u32 = rd_uleb32(r!);
+                mut results: #tag<vec: 8> [u8] = [];
+                mut q: u32 = 0;
+                while (q! < r_cnt!) {
+                    let vt: u8 = rd_u8(r!);
+                    #push results! vt;
+                    q! += 1;
+                }
+                q;
+                r_cnt;
+
+                let _t: u32 = mod_add_type(m!, params!, results!);
+                _t;
+                params;
+                results;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_IMPORT!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let mod_sp: Span = rd_span_advance(r!, m!);
+                let fld_sp: Span = rd_span_advance(r!, m!);
+                let kind: u8 = rd_u8(r!);
+
+                if (kind! == (@KIND_FUNC!)) {
+                    let tidx: u32 = rd_uleb32(r!);
+                    let _im: u32 = mod_add_import(m!, #t mod_sp!, #t fld_sp!, #t kind!, #t tidx!);
+                    _im;
+                } else if (kind! == (@KIND_TABLE!)) {
+                    let et: u8 = rd_u8(r!);
+                    let lim: MemoryDef = decode_limits(r!);
+                    let hm: bool = @(lim!.has_max!);
+                    let mn: u32 = @(lim!.min!);
+                    let mx: u32 = @(lim!.max!);
+                    lim;
+                    let tbl_i: u32 = mod_add_table(m!, #t et!, #t hm!, #t mn!, #t mx!);
+                    let _im: u32 = mod_add_import(m!, #t mod_sp!, #t fld_sp!, #t kind!, #t tbl_i!);
+                    _im;
+                } else if (kind! == (@KIND_MEM!)) {
+                    let lim: MemoryDef = decode_limits(r!);
+                    let hm: bool = @(lim!.has_max!);
+                    let mn: u32 = @(lim!.min!);
+                    let mx: u32 = @(lim!.max!);
+                    lim;
+                    let mem_i: u32 = mod_add_memory(m!, #t hm!, #t mn!, #t mx!);
+                    let _im: u32 = mod_add_import(m!, #t mod_sp!, #t fld_sp!, #t kind!, #t mem_i!);
+                    _im;
+                } else if (kind! == (@KIND_GLOBAL!)) {
+                    let vt: u8 = rd_u8(r!);
+                    let mut_b: u8 = rd_u8(r!);
+                    let is_mut: bool = (mut_b != 0);
+                    let glb_i: u32 = mod_add_global(m!, #t vt!, #t is_mut!, 0, 0);
+                    let _im: u32 = mod_add_import(m!, #t mod_sp!, #t fld_sp!, #t kind!, #t glb_i!);
+                    _im;
+                } else {
+                    mod_sp;
+                    fld_sp;
+                    kind;
+                }
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_FUNCTION!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let tidx: u32 = rd_uleb32(r!);
+                #push func_sig_indices! tidx;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_TABLE!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let et: u8 = rd_u8(r!);
+                let lim: MemoryDef = decode_limits(r!);
+                let hm: bool = @(lim!.has_max!);
+                let mn: u32 = @(lim!.min!);
+                let mx: u32 = @(lim!.max!);
+                lim;
+                let _t: u32 = mod_add_table(m!, #t et!, #t hm!, #t mn!, #t mx!);
+                _t;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_MEMORY!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let lim: MemoryDef = decode_limits(r!);
+                let hm: bool = @(lim!.has_max!);
+                let mn: u32 = @(lim!.min!);
+                let mx: u32 = @(lim!.max!);
+                lim;
+                let _m: u32 = mod_add_memory(m!, #t hm!, #t mn!, #t mx!);
+                _m;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_GLOBAL!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let vt: u8 = rd_u8(r!);
+                let mut_b: u8 = rd_u8(r!);
+                let is_mut: bool = (mut_b != 0);
+                let init_sp: Span = decode_const_expr(r!, m!);
+                let i_off: u32 = @(init_sp!.off!);
+                let i_cnt: u32 = @(init_sp!.size!);
+                init_sp;
+                let _g: u32 = mod_add_global(m!, #t vt!, #t is_mut!, #t i_off!, #t i_cnt!);
+                _g;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_EXPORT!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let name_sp: Span = rd_span_advance(r!, m!);
+                let kind: u8 = rd_u8(r!);
+                let idx: u32 = rd_uleb32(r!);
+                let _e: u32 = mod_add_export(m!, #t name_sp!, #t kind!, #t idx!);
+                _e;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_START!)) {
+            let sf: u32 = rd_uleb32(r!);
+            mod_set_start(m!, #t sf!);
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_ELEMENT!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let flags: u32 = rd_uleb32(r!);
+                mut tbl_idx: u32 = 0;
+                if ((flags! & 3) == 2) {
+                    tbl_idx! = rd_uleb32(r!);
+                }
+                mut off_s: u32 = 0;
+                mut off_c: u32 = 0;
+                if ((flags! & 1) == 0) {
+                    let sp: Span = decode_const_expr(r!, m!);
+                    off_s! = @(sp!.off!);
+                    off_c! = @(sp!.size!);
+                    sp;
+                }
+                mut ek: u8 = 0;
+                if ((flags! & 3) != 0) {
+                    ek! = rd_u8(r!);
+                }
+                let icnt: u32 = rd_uleb32(r!);
+                let ioff: u32 = #conv<u32> (#len m!.aux_u32!);
+                mut k: u32 = 0;
+                while (k! < icnt!) {
+                    let fidx: u32 = rd_uleb32(r!);
+                    let _a: u32 = mod_push_aux(m!, #t fidx!);
+                    _a;
+                    k! += 1;
+                }
+                k;
+                let _el: u32 = mod_add_elem(m!, #t flags!, #t tbl_idx!, #t off_s!, #t off_c!, #t ek!, #t ioff!, #t icnt!);
+                _el;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_DATA_COUNT!)) {
+            let _dc: u32 = rd_uleb32(r!);
+            _dc;
+            m!.has_data_count! = true;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_CODE!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            let sig_len: u32 = #conv<u32> (#len func_sig_indices!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let body_sz: u32 = rd_uleb32(r!);
+                let body_end: u32 = (@(r!.pos!)) + body_sz;
+
+                mut tidx: u32 = 0;
+                if (i! < sig_len!) {
+                    tidx! = @func_sig_indices![i!];
+                }
+                let def_idx: u32 = mod_begin_func(m!, #t tidx!);
+
+                let loc_grp_cnt: u32 = rd_uleb32(r!);
+                mut l: u32 = 0;
+                while (l! < loc_grp_cnt!) {
+                    let lcnt: u32 = rd_uleb32(r!);
+                    let lvt: u8 = rd_u8(r!);
+                    let def_c: u32 = @def_idx!;
+                    mod_func_add_locals(m!, #t def_c!, #t lcnt!, #t lvt!);
+                    l! += 1;
+                }
+                l;
+                loc_grp_cnt;
+
+                while ((@(r!.pos!)) < body_end!) {
+                    let def_c2: u32 = @def_idx!;
+                    let op_b: u8 = decode_one_inst(r!, m!, #t def_c2!, true);
+                    if ((op_b == 0x0B) && ((@(r!.pos!)) == body_end!)) {
+                        let _pop = #pop m!.insts!;
+                        _pop;
+                        m!.funcs![def_idx!].inst_count! -= 1;
+                    }
+                }
+                body_end;
+                def_idx;
+                i! += 1;
+            }
+            i;
+            cnt;
+            sig_len;
+            last_sec! = @sec_id!;
+        } else if (sec_id! == (@SEC_DATA!)) {
+            let cnt: u32 = rd_uleb32(r!);
+            mut i: u32 = 0;
+            while (i! < cnt!) {
+                let flags: u32 = rd_uleb32(r!);
+                mut mem_i: u32 = 0;
+                if (flags! == 2) {
+                    mem_i! = rd_uleb32(r!);
+                }
+                mut off_s: u32 = 0;
+                mut off_c: u32 = 0;
+                if ((flags! & 1) == 0) {
+                    let sp: Span = decode_const_expr(r!, m!);
+                    off_s! = @(sp!.off!);
+                    off_c! = @(sp!.size!);
+                    sp;
+                }
+                let data_sp: Span = rd_span_advance(r!, m!);
+                let _d: u32 = mod_add_data(m!, #t flags!, #t mem_i!, #t off_s!, #t off_c!, #t data_sp!);
+                _d;
+                i! += 1;
+            }
+            i;
+            cnt;
+            last_sec! = @sec_id!;
+        }
+
+        // Always snap cursor to exact section end
+        r!.pos! = sec_end;
+        sec_id;
+    }
+
+    last_sec;
+    func_sig_indices;
+    r;
+    return m;
+}
